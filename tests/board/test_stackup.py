@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 
@@ -185,3 +186,63 @@ def test_board_with_fewer_than_two_copper_layers_uses_fallback() -> None:
     assert [layer.name for layer in stackup.metal_layers] == ["B.CU", "F.CU"]
     assert stackup.total_thickness == pytest.approx(1.67)
     assert any("fewer than two copper" in note for note in notes)
+
+
+def _four_layer_rows(*, dielectric_thicknesses: tuple[float, ...] | None = None) -> list[Layer]:
+    """A top-down 4-layer matrix, optionally with known dielectric thicknesses."""
+
+    rows = [
+        Layer(name="F.CU", row=1, type=LayerType.SIGNAL),
+        Layer(name="PREPREG", row=2, type=LayerType.DIELECTRIC),
+        Layer(name="IN1.CU", row=3, type=LayerType.SIGNAL),
+        Layer(name="CORE", row=4, type=LayerType.DIELECTRIC),
+        Layer(name="IN2.CU", row=5, type=LayerType.SIGNAL),
+        Layer(name="PREPREG2", row=6, type=LayerType.DIELECTRIC),
+        Layer(name="B.CU", row=7, type=LayerType.SIGNAL),
+    ]
+    if dielectric_thicknesses is not None:
+        for row, thickness in zip((1, 3, 5), dielectric_thicknesses, strict=True):
+            rows[row] = replace(rows[row], thickness=thickness)
+    return rows
+
+
+def test_four_layer_board_with_no_thicknesses_uses_1_6mm_preset() -> None:
+    stackup, notes = stackup_from_board(Board(stackup=_four_layer_rows()))
+
+    assert len(stackup.metal_layers) == 4
+    assert all(layer.thickness == pytest.approx(0.035) for layer in stackup.metal_layers)
+    # Bottom-up: prepreg, core, prepreg from the documented 1.6 mm preset.
+    assert [layer.thickness for layer in stackup.dielectrics] == pytest.approx(
+        [0.2104, 1.065, 0.2104]
+    )
+    assert stackup.total_thickness == pytest.approx(1.6258)
+
+    joined = "\n".join(notes)
+    assert "4-layer" in joined
+    assert "preset" in joined
+    # The degenerate 1.6 mm-per-gap build (4.94 mm) must not reappear.
+    assert stackup.total_thickness < 2.0
+
+
+def test_four_layer_known_dielectric_thicknesses_are_honoured() -> None:
+    board = Board(stackup=_four_layer_rows(dielectric_thicknesses=(0.1, 0.8, 0.2)))
+    stackup, notes = stackup_from_board(board)
+
+    assert [layer.thickness for layer in stackup.dielectrics] == pytest.approx([0.2, 0.8, 0.1])
+    assert stackup.total_thickness == pytest.approx(1.24)
+    assert not any("preset" in note for note in notes)
+
+
+def test_two_layer_board_with_no_dielectric_rows_keeps_existing_default() -> None:
+    board = Board(
+        stackup=[
+            Layer(name="F.CU", row=1, type=LayerType.SIGNAL),
+            Layer(name="B.CU", row=2, type=LayerType.SIGNAL),
+        ]
+    )
+    stackup, notes = stackup_from_board(board)
+
+    assert len(stackup.metal_layers) == 2
+    assert [layer.thickness for layer in stackup.dielectrics] == pytest.approx([1.6])
+    assert stackup.total_thickness == pytest.approx(1.67)
+    assert not any("preset" in note for note in notes)

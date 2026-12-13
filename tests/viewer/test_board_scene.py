@@ -100,6 +100,31 @@ def test_component_box_is_translated_from_local_package_bounds(testboard) -> Non
     assert zmax - zmin == pytest.approx(1.0, abs=1e-5)
 
 
+def test_polygon_budget_is_enforced_on_triangulated_counts() -> None:
+    """The budget targets triangles, not the much smaller polygon-cell count."""
+
+    features = [
+        LineFeature(
+            Point((index % 60) * 1.5, (index // 60) * 1.5),
+            Point((index % 60) * 1.5 + 1.0, (index // 60) * 1.5),
+            width=0.1,
+        )
+        for index in range(3000)
+    ]
+    board = Board(
+        name="dense",
+        copper_layers={"F.CU": CopperLayer(name="F.CU", features=features)},
+    )
+
+    unbudgeted = BoardScene(board, max_triangles=10_000_000)
+    assert unbudgeted.triangle_count > unbudgeted.polygon_count
+
+    budget = 5_000
+    scene = BoardScene(board, max_triangles=budget)
+    assert scene.triangle_count <= budget
+    assert any("triangles" in warning and "decimating" in warning for warning in scene.warnings)
+
+
 def test_degenerate_features_warn_instead_of_crashing() -> None:
     board = Board(
         name="degenerate",

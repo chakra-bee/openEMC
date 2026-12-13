@@ -70,7 +70,7 @@ DEFAULT_COMPONENT_OPACITY = 1.0
 DEFAULT_COMPONENT_HEIGHT_MM = 1.0
 #: Default component footprint when ``package_bounds`` is missing (millimetres).
 DEFAULT_COMPONENT_SIZE_MM = 5.0
-#: Polygon budget above which a warning is emitted and copper is decimated.
+#: Triangle budget above which a warning is emitted and meshes are decimated.
 DEFAULT_MAX_TRIANGLES = 200_000
 
 
@@ -293,7 +293,8 @@ class BoardScene:
     default_trace_width:
         Width used when a line/slot has no usable width.
     max_triangles:
-        Soft polygon budget; exceeding it warns and decimates copper meshes.
+        Soft triangle budget; exceeding it warns and decimates copper meshes
+        (or every mesh if non-copper geometry alone exceeds the budget).
     """
 
     def __init__(
@@ -361,9 +362,45 @@ class BoardScene:
     def polygon_count(self) -> int:
         """Approximate polygon (cell) count over all rendered meshes."""
 
-        meshes = [self.substrate, self.vias, self.components]
-        meshes.extend(self.copper.values())
-        return sum(int(mesh.n_cells) for mesh in meshes if mesh is not None)
+        return sum(int(mesh.n_cells) for _, mesh in self._render_meshes().items())
+
+    @property
+    def triangle_count(self) -> int:
+        """Triangle count over all rendered meshes after triangulation.
+
+        Copper meshes are polygon soups (extruded traces, pads and planes), so
+        their cell count badly understates the triangles a GPU actually draws.
+        This property triangulates each rendered mesh so the budget is checked
+        against the real triangle load.
+        """
+
+        return sum(self._triangulated(mesh).n_cells for _, mesh in self._render_meshes().items())
+
+    def _render_meshes(self) -> dict[str, pv.PolyData]:
+        """Map stable actor keys to the meshes that will be rendered."""
+
+        meshes: dict[str, pv.PolyData] = {}
+        if self.substrate is not None:
+            meshes["substrate"] = self.substrate
+        for name, mesh in self.copper.items():
+            meshes[f"copper:{name}"] = mesh
+        if self.vias is not None:
+            meshes["vias"] = self.vias
+        if self.components is not None:
+            meshes["components"] = self.components
+        return meshes
+
+    def _set_render_mesh(self, key: str, mesh: pv.PolyData) -> None:
+        """Replace the rendered mesh stored under *key*."""
+
+        if key == "substrate":
+            self.substrate = mesh
+        elif key == "vias":
+            self.vias = mesh
+        elif key == "components":
+            self.components = mesh
+        elif key.startswith("copper:"):
+            self.copper[key.split(":", 1)[1]] = mesh
 
     def to_plotter(
         self,
@@ -657,23 +694,104 @@ class BoardScene:
     # -- budget ----------------------------------------------------------
 
     def _enforce_polygon_budget(self) -> None:
-        total = self.polygon_count
+        """Decimate until the *triangulated* scene fits :attr:`max_triangles`.
+
+        The old implementation compared raw cell counts.  Copper meshes are
+        polygon soups, so that count missed most of the triangles: HackRF's
+        269 k cells triangulate to ~844 k triangles, and a 25 % cell-based
+        decimation left almost the same triangle load because ``decimate``
+        cannot collapse disconnected extruded features.  We therefore
+        triangulate first, take the real triangle count and decimate with
+        ``decimate_pro`` (which works on disconnected geometry).
+        """
+
+        meshes = self._render_meshes()
+        upper_bound = sum(self._triangle_upper_bound(mesh) for mesh in meshes.values())
+        if upper_bound <= self.max_triangles:
+            return
+
+        # Over budget: pay for one exact triangulation and reuse it below.
+        triangulated = {key: self._triangulated(mesh) for key, mesh in meshes.items()}
+        counts = {key: mesh.n_cells for key, mesh in triangulated.items()}
+        total = sum(counts.values())
         if total <= self.max_triangles:
             return
-        self.warnings.append(
-            f"scene has {total} polygons (> {self.max_triangles}); decimating copper"
-        )
-        ratio = max(0.05, min(1.0, self.max_triangles / float(total)))
-        for name, mesh in list(self.copper.items()):
-            try:
-                simplified = mesh.triangulate().decimate(1.0 - ratio)
-            except (RuntimeError, TypeError, ValueError) as exc:  # pragma: no cover
-                self.warnings.append(f"{name}: decimation failed ({exc})")
-                continue
-            if simplified.n_points > 0:
-                self.copper[name] = simplified
+
+        self.warnings.append(f"scene has {total} triangles (> {self.max_triangles}); decimating")
+
+        # Decimate copper only while it can absorb the whole overshoot, so
+        # small vias/components/substrate keep their original geometry.
+        for _attempt in range(3):
+            if total <= self.max_triangles:
+                break
+            copper_keys = [key for key in counts if key.startswith("copper:")]
+            other_total = total - sum(counts[key] for key in copper_keys)
+            if copper_keys and other_total < self.max_triangles:
+                target_total = self.max_triangles - other_total
+                keys = copper_keys
+            else:
+                target_total = self.max_triangles
+                keys = [key for key in counts if counts[key] > 4]
+            if not keys:
+                break
+
+            # A little headroom absorbs per-mesh rounding in the decimator.
+            target_source = sum(counts[key] for key in keys)
+            factor = (target_total / float(target_source)) * 0.995
+            for key in keys:
+                mesh = triangulated[key]
+                current = mesh.n_cells
+                target = int(current * factor)
+                if target >= current or current <= 4:
+                    continue
+                target = max(target, 4)
+                try:
+                    simplified = mesh.decimate_pro(1.0 - target / float(current))
+                except (RuntimeError, TypeError, ValueError) as exc:  # pragma: no cover
+                    self.warnings.append(f"{key}: decimation failed ({exc})")
+                    continue
+                if simplified.n_points == 0 or simplified.n_cells >= current:
+                    continue
+                simplified = self._triangulated(simplified)
+                self._set_render_mesh(key, simplified)
+                triangulated[key] = simplified
+                counts[key] = simplified.n_cells
+
+            total = sum(counts.values())
+        if total > self.max_triangles:  # pragma: no cover - decimator shortfall
+            self.warnings.append(
+                f"scene still has {total} triangles after decimation (budget {self.max_triangles})"
+            )
 
     # -- utilities -------------------------------------------------------
+
+    @staticmethod
+    def _triangle_upper_bound(mesh: pv.PolyData) -> int:
+        """Cheap upper bound on the triangulated cell count of *mesh*.
+
+        Polygons and triangle strips with ``k`` vertices become at most
+        ``k - 2`` triangles.  Reading the VTK offset arrays avoids the cost of
+        an actual triangulation when the scene is already under budget.
+        """
+
+        total = 0
+        try:
+            offsets_list = (np.asarray(mesh.face_offsets), np.asarray(mesh.strip_offsets))
+        except AttributeError:  # pragma: no cover - older PyVista
+            return int(mesh.n_cells)
+        for offsets in offsets_list:
+            if offsets.size > 1:
+                total += int(np.maximum(np.diff(offsets) - 2, 0).sum())
+        return max(total, 0)
+
+    @staticmethod
+    def _triangulated(mesh: pv.PolyData) -> pv.PolyData:
+        """Return an all-triangle copy of *mesh* (or *mesh* if that fails)."""
+
+        try:
+            return mesh.triangulate()
+        except (RuntimeError, TypeError, ValueError):  # pragma: no cover
+            return mesh
 
     @staticmethod
     def _merge(meshes: list[pv.PolyData]) -> pv.PolyData | None:

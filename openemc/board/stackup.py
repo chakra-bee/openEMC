@@ -14,6 +14,13 @@ Coordinates are millimetres.  Dielectric constants are relative and loss
 tangents are dimensionless.  Missing data is filled by
 :func:`stackup_from_board`; every substitution is recorded in the returned
 notes so the caller can surface it to the user.
+
+A 4-metal-layer board whose exporter omitted *all* dielectric thicknesses
+would otherwise receive a 1.6 mm dielectric in **each** of its three gaps
+(4.8 mm of dielectric).  Instead, gaps without thickness data use
+:data:`FOUR_LAYER_PRESET_DIELECTRICS`, a documented JLCPCB-style 1.6 mm
+four-layer build (35 um foils, 0.2104 / 1.065 / 0.2104 mm dielectrics).  The
+two-layer default path is unchanged.
 """
 
 from __future__ import annotations
@@ -34,6 +41,14 @@ DEFAULT_DIELECTRIC_THICKNESS = 1.6
 
 #: Fallback solder-mask thickness (10 um per side).
 DEFAULT_SOLDER_MASK_THICKNESS = 0.010
+
+#: Dielectric thicknesses (mm, ordered top to bottom) of the standard 1.6 mm
+#: 4-layer preset.  These are the JLCPCB ``JLC04161H-7628`` numbers and also
+#: the values carried by the HackRF One export: 0.2104 mm prepreg, 1.065 mm
+#: core, 0.2104 mm prepreg.  Together with four 35 um foils the copper plus
+#: dielectric build is 1.626 mm (1.646 mm including the default 10 um masks),
+#: i.e. the customary 1.6 mm nominal finished thickness.
+FOUR_LAYER_PRESET_DIELECTRICS = (0.2104, 1.065, 0.2104)
 
 
 @dataclass(frozen=True)
@@ -383,20 +398,27 @@ def _dielectric_specs(
     bottom_copper: str,
     defaults: StackupDefaults,
     notes: list[str],
+    preset_total: float | None = None,
 ) -> list[_LayerSpec]:
-    """Turn the dielectric rows of one copper gap into top-down layer specs."""
+    """Turn the dielectric rows of one copper gap into top-down layer specs.
 
+    *preset_total*, when given, replaces ``defaults.dielectric_thickness`` as
+    the total thickness assigned to a gap that carries no thickness data (the
+    4-layer preset below).  Known row thicknesses always win.
+    """
+
+    fallback_total = preset_total if preset_total is not None else defaults.dielectric_thickness
     if not rows:
         name = f"DIELECTRIC_{gap + 1}"
         notes.append(
             f"no dielectric defined between {top_copper!r} and {bottom_copper!r}; "
-            f"inserting {defaults.dielectric_thickness:.3f} mm {defaults.dielectric_material}"
+            f"inserting {fallback_total:.3f} mm {defaults.dielectric_material}"
         )
         return [
             _LayerSpec(
                 kind="dielectric",
                 name=name,
-                thickness=defaults.dielectric_thickness,
+                thickness=fallback_total,
                 material=defaults.dielectric_material,
                 epsilon_r=defaults.dielectric_constant,
                 loss_tangent=defaults.loss_tangent,
@@ -405,11 +427,11 @@ def _dielectric_specs(
 
     known = [thickness for row in rows if (thickness := _positive(row.thickness)) is not None]
     if not known:
-        share = defaults.dielectric_thickness / len(rows)
+        share = fallback_total / len(rows)
         fallback_thicknesses = [share] * len(rows)
         notes.append(
             f"dielectric gap between {top_copper!r} and {bottom_copper!r} has no "
-            f"thickness; splitting {defaults.dielectric_thickness:.3f} mm over "
+            f"thickness; splitting {fallback_total:.3f} mm over "
             f"{len(rows)} layer(s)"
         )
     else:
@@ -618,9 +640,25 @@ def stackup_from_board(
 
     copper_names = [row.name for row in copper_rows]
     copper_specs = [_copper_spec(row, defaults, notes) for row in copper_rows]
+
+    four_layer = len(copper_rows) == 4
+    preset_gaps = [not any(_positive(row.thickness) for row in rows) for rows in gap_dielectrics]
+    if four_layer and any(preset_gaps):
+        notes.append(
+            "4-layer board has missing dielectric thickness; using the standard "
+            "1.6 mm 4-layer preset (35 um Cu foils, "
+            + " / ".join(f"{value:g} mm" for value in FOUR_LAYER_PRESET_DIELECTRICS)
+            + " dielectrics) for gaps without thickness data"
+        )
+
     for position, copper_spec in enumerate(copper_specs):
         top_down.append(copper_spec)
         if position < len(copper_specs) - 1:
+            preset_total = (
+                FOUR_LAYER_PRESET_DIELECTRICS[position]
+                if four_layer and preset_gaps[position]
+                else None
+            )
             top_down.extend(
                 _dielectric_specs(
                     gap_dielectrics[position],
@@ -629,6 +667,7 @@ def stackup_from_board(
                     bottom_copper=copper_names[position + 1],
                     defaults=defaults,
                     notes=notes,
+                    preset_total=preset_total,
                 )
             )
 
@@ -688,6 +727,7 @@ __all__ = [
     "DEFAULT_DIELECTRIC_THICKNESS",
     "DEFAULT_SOLDER_MASK_THICKNESS",
     "DEFAULT_STACKUP",
+    "FOUR_LAYER_PRESET_DIELECTRICS",
     "DielectricLayer",
     "MetalLayer",
     "SolderMaskLayer",

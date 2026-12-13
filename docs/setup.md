@@ -44,6 +44,7 @@ bash scripts/check_env.sh
 
 ```bash
 bash scripts/fetch_sample_odbpp.sh   # official ODB++ v8.1 sample -> downloads/
+bash scripts/fetch_realboards.sh     # HackRF One ODB++ -> external/agni-samples/
 ```
 
 Downloads are gitignored (ODB++ sample redistribution is restricted).

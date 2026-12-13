@@ -51,6 +51,16 @@ on the same island over a 14 mm plane opening (`control_moat_plane` repeats
 venv/bin/openemc-import examples/testboard/odb/testboard.zip   # --json: machine-readable
 ```
 
+### Real boards
+
+`bash scripts/fetch_realboards.sh` fetches the openly licensed HackRF One
+ODB++ job into gitignored `external/agni-samples/` (pinned SHA-256, idempotent).
+Then run the real-board scenario:
+
+```bash
+venv/bin/openemc-run examples/realboards/hackrf_one/scenario_usb_esd.json
+```
+
 ## Repo layout
 
 ```
