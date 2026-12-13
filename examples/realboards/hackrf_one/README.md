@@ -615,6 +615,120 @@ venv/bin/openemc-run examples/realboards/hackrf_one/scenario_shield_vaa_nodecap.
 venv/bin/openemc-run examples/realboards/hackrf_one/scenario_shield_vcc_entrycap.json
 ```
 
+## USB-GND strike, multi-probe map
+
+**Field event being mapped.** An ESD gun contacts the USB **ground/shield
+connection point** of a board whose shield is bonded to ground, with **no USB
+cable inserted** (a floating board). The maintainer suspects a brown-out on many
+components. On HackRF One the literal mapping is not available: the parsed
+ODB++ has **no J1 pins on net `GND`** — all twelve shell pads are net
+`/mcu/usb/power/USB_SHIELD`, and the optional shell-to-ground bond parts **R35
+and C155 are DNP** (see the entry-cap discussion above). The strike therefore
+uses **R35 pin 1, (176.284, −115.600) mm, net `GND`, layer `C1F`** — the
+ground-side pad of the USB-shield bond at the connector, i.e. the point where a
+bonded-shield variant would dump the gun current into board ground. It is a
+*different* strike from the committed shield-tab scenarios (J1-6), so amplitudes
+are comparable but not identical. "Floating board" is the model default: no
+cable, MUR absorbing boundaries, no chassis.
+
+**One extraction, five observations.** The scenario is
+`scenario_usb_gnd_multiprobe.json` (`workflow: "multi_probe"`). A single forward
+FDTD run records the strike and every probe; the forward-only `Z11` + `Zk1`
+model is fitted once and one ngspice transient produces all five waveforms.
+`em` options are identical to the shield scenarios (1.5 mm base cell, 5 mm
+padding, 10 GHz, 5 ns), with the coupling region tightened to the bounding box
+of strike + probes: `[120.0, −144.918, 178.316, −115.6]` mm (58.3 × 29.3 mm;
+22,680 cells, 0.335 ps timestep, 14,935 steps).
+
+| # | Port | Topology / kind | Orientation | Span | Net |
+|---|---|---|---|---|---|
+| 1 | `ESD_USB_GND` | single-ended / excite | z (`C1F`→`C2`) | 0.236 mm | `GND` |
+| 2 | `VBUS_RAIL` | single-ended / probe | z (`C1F`→`C2`) | 0.236 mm | `Net-(FB1-Pad1)` |
+| 3 | `VCC_RAIL_U23` | single-ended / probe | z (`C1F`→`C2`) | 0.236 mm | `VCC` |
+| 4 | `VAA_RAIL_PLANE` | single-ended / probe | z (`C3`→`C2`) | 1.080 mm | `VAA` |
+| 5 | `GND_MIDBOARD` | single-ended / probe | z (`C2`→`C3`) | 1.080 mm | `GND` |
+| 6 | `U23_diff` | **differential** / probe | x (`C1F`, pins 135→134) | **0.500 mm** | `VCC-GND` |
+
+The differential pair is U23 **VCC pin 135** (160.385, −144.564) mm against the
+adjacent **GND pin 134** (160.031, −144.918) mm — the 0.50 mm neighbours found
+in the package forensics (pin 136 is the 1.01 mm VCC neighbour). The pad-centre
+vector is 45°; its dominant axis is x, so the port is a 0.354 × 0.354 mm
+horizontal lumped element on `C1F`, measuring `V(pin 135) − V(pin 134)`.
+Its `net` is auto-derived as `VCC-GND`.
+
+**Measured response** (4 kV / 150 pF / 330 Ω / 150 nH; dip and spike are the
+negative/positive extrema of the SPICE probe waveform; percentages relative to
+the nominal rail):
+
+| Probe | Dip | Spike | Peak-to-peak | % of nominal | Fit artifact |
+|---|---|---|---|---|---|
+| **VBUS** (5 V) | **−0.691 V** @ 1.57 ns (−13.8 %) | **+1.208 V** @ 0.11 ns (+24.2 %) | **1.899 V** | 38.0 % | no |
+| **VCC** (3.3 V) | −0.305 mV @ 0.45 ns (−0.009 %) | +8.271 mV @ 1.33 ns (+0.251 %) | 8.576 mV | 0.26 % | no |
+| **VAA** (3.3 V) | −2.006 mV @ 1.87 ns (−0.061 %) | +3.786 mV @ 2.05 ns (+0.115 %) | 5.792 mV | 0.176 % | no |
+| **GND mid-board** | −3.786 mV @ 2.05 ns | +2.006 mV @ 1.87 ns | 5.792 mV | — | no |
+| **U23 differential** (VCC−GND) | **−10.839 mV** @ 1.25 ns | +2.792 mV @ 0.17 ns | **13.631 mV** | 0.413 % | no |
+
+The `VAA_RAIL_PLANE` and `GND_MIDBOARD` waveforms are **exact negatives of each
+other** (`max|VAA + GND| = 0`): they are the same `C2`↔`C3` gap observed from
+opposite sides. This is the cleanest consistency check on the single-run
+extraction — the multi-probe fit reproduces the reciprocity that previously
+required two separate 2-port runs.
+
+**Wall-time comparison** (cold, whole orchestrations):
+
+| Approach | FDTD extractions | Wall time |
+|---|---|---|
+| Old: one scenario per probe | 4 | 34.7 (VBUS) + 37.2 (VCC) + 33.2 (VAA) + 44.9 (GND) ≈ **150 s** (~135 s if the GND probe is counted at ~30 s) |
+| **New: one `multi_probe` run** | **1** | **40.4 s** (import 2.4 s, ports 29.9 s, EM 5.9 s, SPICE 2.3 s) |
+
+The new run is ~3.7× faster than the four committed cold runs (3.3× against the
+~135 s estimate) and produces five probe waveforms, including the differential
+one, from a single 22,680-cell FDTD map. The EM solver itself took 5.9 s; most
+of the remaining time is the one-time board/port build.
+
+**Consistency with the committed shield-tab strike** (different strike, so
+different amplitudes — same order expected):
+
+| Probe | Shield tab J1-6 (committed) | USB-GND bond (new) | Ratio |
+|---|---|---|---|
+| VBUS p-p | 7.656 V | 1.899 V | 25 % |
+| VCC p-p | 15.4 mV | 8.58 mV | 56 % |
+| VAA p-p | 17.0 mV | 5.79 mV | 34 % |
+| GND mid-board p-p | 17.1 mV | 5.79 mV | 34 % |
+
+All four are smaller under the GND-bond strike than under the wide shell tab,
+which is plausible: the shell tab launches a broader plane wave, while the
+bond pad is a small via-scale contact ~7.9 mm away on the same connector. The
+VAA↔GND mirror remains exact.
+
+**What the differential result says about the brown-out hypothesis.** In the
+same run, the local `VCC−VSS` pair at U23 moves **13.63 mV p-p**, **1.59× the
+single-ended VCC-vs-plane excursion (8.58 mV p-p)** measured at U23 pin 4. That
+direction supports the common-mode-lift idea: a single-ended probe referenced to
+a distant plane under-observes what the die's own local `VDD−VSS` pair sees.
+But the absolute number is **small**: 0.41 % of 3.3 V, and **12× below the
+166.7 mV p-p** that the single-ended VCC probe recorded under the *MCU GND-pin
+strike* (`scenario_mcu_gnd_vcc.json`). That earlier number is not a like-for-like
+comparison: the gun struck U23 pin 134 itself, 0.5 mm from the differential
+pair, whereas this field-mapped strike is at the connector ~60 mm away. The
+honest reading is therefore: **the differential port confirms that local
+VCC−VSS sees more than a distant-plane single-ended probe, but at a
+connector-GND strike it does not reproduce a brown-out-scale excursion.**
+Reasons to expect the model to under-report a real die-level event: the 0.5 mm
+pair averages a very local differential and is sensitive to mesh resolution; the
+LQFP package internals (die-to-lead bond wire, leadframe, on-die `VDD/VSS` grid)
+are **not modelled**; the regulator, powered DC operating point and load are
+absent; and HackRF's shield bond is DNP, so the real board's bonding topology
+(a populated 0 Ω/ferrite or a chassis connection) is not represented. The
+brown-out mechanism in the field may also involve cable/chassis current and
+multiple connector strikes, neither of which is in a single floating-board run.
+
+Reproduce (one cold run, ~40 s):
+
+```bash
+venv/bin/openemc-run examples/realboards/hackrf_one/scenario_usb_gnd_multiprobe.json
+```
+
 ## Regenerate
 
 ```bash

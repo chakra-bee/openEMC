@@ -111,6 +111,22 @@ are upper bounds. Populating the board's DNP shield-to-GND pads (100 nF) at the
 A "will it reset" verdict was deliberately not shipped; loaded-probe (Z22) or
 3-port extraction is the prerequisite for quantifying rail decap.
 
+### M3.6 — Multi-observation extraction & differential pin pairs *(Dec 2026)*
+One strike now returns the response at **many** observation points in a single
+FDTD run.  The EM stage defines one excitation port plus N probe ports and
+records u/i at all of them; the SPICE stage fits `Z11` once and one forward
+transfer (`Z21` … `ZN1`) per probe, realises them as parallel state-space blocks
+in one subcircuit and runs the ESD gun once.  New horizontal **differential
+pin-pair** ports sit between two pads on the same copper layer (same-layer
+validation, 0.3–15 mm pad-centre distance, orientation along the dominant axis)
+and measure `V(pin_a) - V(pin_b)` directly.  Scenarios opt in with
+`workflow: "multi_probe"`, `probes: [...]` and `differential_pairs: [...]`;
+the component overlay accepts `at_probe: <name>` for shunts at a named probe.
+The reverse excitation / `Z22` is intentionally **not** run: as in the existing
+2-port model the probe is an ideal voltage sense, so the loading seen by the gun
+is the single fitted `Z11` and the response map is the forward transfer only.
+Viewer/CLI output plots and summarises one curve/bounce per probe.
+
 ### M4 — Signaling / EMI workflow
 - PRBS-style driver on one trace set → coupled EMI waveform + spectrum at the
   observer point; rise-time degradation metrics.
