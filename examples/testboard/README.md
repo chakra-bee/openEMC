@@ -17,10 +17,15 @@ bottom-plane zone all carry explicit net names.
 | `testboard.kicad_pro` | Minimal KiCad 9 project file (netclass defaults, board settings) |
 | `testboard_iso.kicad_pcb` | Isolation-control variant: default board plus a floating, netless `F.Cu` island |
 | `testboard_iso.kicad_pro` | Project file for the isolation variant |
+| `testboard_moat.kicad_pcb` | True-null variant: the isolation island plus a 14 x 14 mm opening in the `B.Cu` plane under it |
+| `testboard_moat.kicad_pro` | Project file for the moat variant |
 | `scenarios/control_plane.json` | CONTROL A scenario: ESD at J1/SIG1, probe on the mid-board GND plane |
 | `scenarios/control_isolated.json` | CONTROL B scenario: identical ESD, probe on the floating island |
+| `scenarios/control_moat.json` | CONTROL C scenario: the same island probe, but over the plane moat |
+| `scenarios/control_moat_plane.json` | CONTROL D scenario: CONTROL A repeated on the moat board (return-path check) |
 | `odb/testboard.zip` | Regenerable ODB++ v8.1 export (gitignored) |
 | `odb/testboard_iso.zip` | Regenerable ODB++ export of the isolation variant (gitignored) |
+| `odb/testboard_moat.zip` | Regenerable ODB++ export of the moat variant (gitignored) |
 | `README.md` | This document |
 
 ## Board geometry
@@ -232,8 +237,8 @@ plane-probe peak.
 "Absolutely isolated (no conductive path)" must not be read as "zero coupling".
 A true near-zero EM control would need either a hole in the reference plane
 under the observation conductor or a genuinely differential probe between two
-isolated conductors; both are outside this variant because the default plane,
-traces and components are kept identical.
+isolated conductors.  The first option is implemented as the `testboard_moat`
+variant below; the plane, traces and components are still kept identical.
 
 **Mesh / fit caveat.**  The headline numbers use the M2-compatible 1.5 mm cell
 (46 230 cells, 1.49e-13 s timestep).  A 1.0 mm diagnostic (113 176 cells,
@@ -276,6 +281,168 @@ The FDTD results are cached below `config.scratch_dir/openemc_cache`, so a
 repeat run reuses both excitation directions and re-runs only the fast SPICE
 stage.
 
+## True-null moat variant (`testboard_moat`)
+
+`testboard_moat` is the **true near-zero null control**.  CONTROL B proved that
+the island is galvanically isolated, but a 36 mm^2 floating plate 1.6 mm above a
+solid return plane is still a capacitor: the island picks up ~37 % of the plane
+bounce.  The moat removes the plane from under and around the island, so the
+island floats over bare FR-4 and the only remaining path is fringe field to the
+distant plane edge.  This is the standard layout treatment for a sensitive node
+that must be electrically quiet.
+
+### Design
+
+- The observation island is unchanged: a netless, via-less, component-less
+  6.0 mm x 6.0 mm `F.Cu` filled polygon centred at ODB++ `(70, -55)` mm.
+- The `B.Cu` plane is cut with a **14.0 mm x 14.0 mm opening** centred on the
+  island (4.0 mm of clearance beyond each island edge).  In KiCad coordinates
+  the opening is `x = 63..77`, `y = 48..62`.
+- Clearances: the traces end at `y = 16` (opening starts at `y = 48`, 32 mm
+  away), the board-edge plane starts at `x = 0.3`/`99.7` (opening ends at
+  `x = 77`, 22.7 mm away), and the stitching vias are all outside the opening.
+  The stackup, pads, traces, vias and netlist are otherwise identical.
+- **How it is implemented.**  The plane is split into four abutting `GND` zones
+  (a rectangular frame) instead of using a KiCad zone cutout.  KiCad can export
+  a cutout, but only as a single *fractured* contour that runs into the opening
+  along a zero-width slit -- and the ODB++ -> EM extraction in this repository
+  drops explicitly-marked holes inside a plane.  Four simple rectangular
+  surfaces are unambiguous end to end.  The four zones carry distinct priorities
+  so KiCad DRC reports **0 violations and 0 unconnected items**.
+- DRC on `testboard_moat.kicad_pcb`: 0 violations, 0 unconnected items.
+
+### What the ODB++ export contains
+
+- `steps/pcb/layers/b.cu/features`: 6 via pads plus **4 surfaces** (instead of
+  the single solid plane).  The four surfaces tile the plane minus the moat:
+  `4741.38 + 1759.38 + 877.80 + 317.80 = 7696.36 mm^2`, exactly
+  `99.4 x 79.4 - 14 x 14`.  No surface covers `(70, -55)`; the plane probe site
+  `(50, -40)` and the trace return area are still covered.
+- `steps/pcb/layers/f.cu/features`: still `F 34`; the 36 mm^2 netless island is
+  present exactly as in the iso variant.
+- `steps/pcb/netlists/cadnet/netlist` and `comp_+_top/components`: unchanged
+  (`GND`, `SIG1`-`SIG4`; `J1`, `U1`, `R1`; no `$NONE$`).
+- `openemc.odb.load(...)`: `B.CU` has 4 surfaces, each with one non-hole
+  contour; `F.CU` has the 36 mm^2 island; `snap_point(board, 70, -55)` still
+  returns `net=None`, `kind='surface'`.
+- Because `B.CU` now has no copper at `(70, -55)`, `ports_from_regions`
+  synthesises a 1 mm x 1 mm `B.CU` reference patch in the opening.  The probe
+  therefore measures the island against that floating patch, not against the
+  plane; this is the same probe machinery used for any observation point with
+  no copper underneath.
+
+### Verification run (4 kV IEC 61000-4-2)
+
+Same recipe as CONTROL A/B: injection on the J1/SIG1 launch pad at `(5, -10)`,
+`cell_size_mm=1.5`, `padding_mm=5.0`, `fmax_hz=10 GHz`, `end_time_s=5 ns`,
+`num_threads=4`, MUR boundaries and the same `esd_bounce` 2-port chain.
+`control_moat_plane.json` repeats CONTROL A on the moat board with the same
+simulated region.
+
+| | CONTROL A plane `(50,-40)` | CONTROL B iso island | CONTROL C moat island |
+|---|---|---|---|
+| plane under observation | solid `B.Cu` | solid `B.Cu` | 14 x 14 mm opening |
+| FDTD probe peak (forward) | 2.517 uV | 3.583 uV | **0.9514 uV** |
+| FDTD coupling ratio | 1.026e-3 | 1.398e-3 | **3.712e-4** |
+| FDTD probe RMS | - | 5.19e-7 V | 1.32e-7 V |
+| loaded \|U2/I1\| @ 50 MHz | - | 3.75e-4 ohm | 1.05e-4 ohm |
+| SPICE first-pulse minimum | -0.1643 V @ 0.443 ns | -0.0614 V @ 0.359 ns | **-0.0167 V @ 0.339 ns** |
+| SPICE global minimum (`bounce_peak_v`) | -0.1643 V | -0.0614 V | -0.0551 V @ 8.58 ns\* |
+| \|Z21\| @ 50 MHz (open circuit) | 4.74e-2 ohm | 7.10e-3 ohm | 1.54e-2 ohm |
+| \|Z22\| @ 50 MHz | 1.34e4 ohm | 9.03e2 ohm | 7.27e3 ohm |
+
+\* Late-time vector-fit artifact, not the physical first pulse (see below).
+
+Relative to CONTROL B, the moat reduces the raw FDTD probe peak by **3.77x**,
+the probe RMS by **3.93x** and the loaded low-frequency transfer by **3.56x**,
+while the port capacitance (from \|Z22\|) drops by **8.05x** (roughly 3.5 pF ->
+0.44 pF).  CONTROL D (`control_moat_plane`) reproduces CONTROL A to every digit
+(-0.164271 V, coupling 1.026e-3), so the moat leaves the traces' return path
+untouched.
+
+### Mesh check (1.0 mm cell)
+
+The 1.0 mm diagnostic (113 176 cells, 1.43e-13 s timestep) shows the same
+behaviour:
+
+| 1.0 mm cell | iso island | moat island | moat change |
+|---|---|---|---|
+| FDTD probe peak | 7.817 uV | 1.696 uV | 4.61x lower |
+| FDTD coupling ratio | 2.075e-3 | 4.503e-4 | 4.61x lower |
+| loaded \|U2/I1\| @ 50 MHz | 4.69e-4 ohm | 9.91e-5 ohm | 4.74x lower |
+| SPICE first-pulse minimum | -0.0761 V @ 0.479 ns | -0.0256 V @ 0.364 ns | - |
+| \|Z22\| @ 50 MHz | 8.99e2 ohm | 7.23e3 ohm | 8.05x higher |
+
+The finer mesh raises the raw pickup for both variants by a similar factor
+(2.18x for iso, 1.78x for moat), so the moat ratio is stable at ~4-5x; it is
+not sitting on the numerical floor.
+
+### Interpretation
+
+- The moat **does** what it is supposed to do: it removes the parallel-plate
+  return path, cutting the island's low-frequency port capacitance by ~8x and
+  the loaded ESD coupling by ~3.6-4.7x.  But for this geometry it is not an
+  order-of-magnitude (let alone numerical-zero) null.  A 14 x 14 mm opening
+  leaves ~0.44 pF of fringe to the plane edge, because the plane is only
+  1.6 mm below the island and the opening is only 4 mm wider than the island on
+  each side.  A true near-zero would need a substantially larger opening (so
+  the fringe decays over many dielectric thicknesses), a thicker dielectric, or
+  a driven guard ring.
+- The probe reference matters.  The moat probe is island-to-floating-patch,
+  while the iso probe is island-to-plane.  That is why the *open-circuit*
+  \|Z21\| at 50 MHz can rise even as the loaded voltage falls: with the plane
+  gone, the island is much less loaded (\|Z22\| 8x higher), so a given injected
+  current develops a larger open-circuit voltage.  The loaded transfer
+  (\|U2/I1\|, or the raw FDTD probe voltage) is the fair comparison.
+- **Fit artifact.**  The moat coupling is close enough to the S-parameter
+  numerical error that the vector fit adds a late-time oscillation that is not
+  in the raw FDTD waveform (whose probe peak is at 0.64 ns).  At 1.5 mm the
+  fitted waveform has -0.0551 V at 8.58 ns and +0.0397 V at 3.94 ns; at 1.0 mm
+  it has -0.0476 V at 4.34 ns and +0.0477 V at 10.4 ns.  This is the same
+  low-frequency fit artifact previously seen on the 1.0 mm plane probe
+  (~4.7 ns); it dominates the metric-level `bounce_peak_v` for the moat because
+  the real coupling is small.  Report the raw FDTD probe peak, the loaded
+  transfer and the first-pulse minimum, not the global SPICE minimum.
+- **Cross-check.**  Scaling the iso bounce by the raw FDTD probe ratio gives
+  `0.0614/3.77 = 0.0163 V` at 1.5 mm and `0.0761/4.61 = 0.0165 V` at 1.0 mm.
+  The 1.5 mm first-pulse minimum (-0.0167 V) matches that estimate well; the
+  1.0 mm fitted first pulse (-0.0256 V) is larger and is fit-sensitive.  The
+  raw probe ratio is the robust number at both meshes.
+- **Bottom line.**  Galvanic isolation (CONTROL B) and plane removal (CONTROL C)
+  are different things.  The moat is a real improvement and the correct layout
+  practice, but it still leaves a measurable fringe-coupled null of about
+  -0.016 V (raw scaling at both meshes) against a -0.164 V plane bounce.  The
+  residual is physical field coupling, not a connectivity bug.
+
+### Regenerating and running
+
+```bash
+venv/bin/python examples/testboard/generate_board.py
+kicad-cli pcb export odb examples/testboard/testboard_moat.kicad_pcb \
+    -o examples/testboard/odb/testboard_moat.zip
+```
+
+```bash
+venv/bin/python - <<'PY'
+from pathlib import Path
+from openemc.pipeline import Orchestrator, Scenario
+
+for name in ("control_moat", "control_moat_plane"):
+    scenario = Scenario.load(f"examples/testboard/scenarios/{name}.json")
+    result = Orchestrator().run(scenario, base_dir=Path.cwd())
+    print(name, result.summary_text())
+
+# 1.0 mm diagnostic (not saved as a scenario)
+scenario = Scenario.load("examples/testboard/scenarios/control_moat.json")
+scenario = scenario.with_em(cell_size_mm=1.0)
+print("control_moat@1.0mm", Orchestrator().run(scenario, base_dir=Path.cwd()).summary_text())
+PY
+```
+
+Observed wall times: `control_moat` @1.5 mm 25.5 s (EM 24.3 s + SPICE 1.1 s),
+`control_moat_plane` @1.5 mm 18.4 s, `control_moat` @1.0 mm 54.1 s, iso repeats
+23.7 s and 52.4 s.  The five verification runs total about 2.9 minutes.
+
 ## Regenerating
 
 From the repository root, using the project venv:
@@ -285,8 +452,9 @@ venv/bin/python examples/testboard/generate_board.py
 ```
 
 The script is deterministic: it uses UUIDv5 names derived from stable strings,
-so repeated runs produce byte-identical UUIDs and coordinates.  It writes both
-`testboard.*` (default) and `testboard_iso.*` (isolation variant).
+so repeated runs produce byte-identical UUIDs and coordinates.  It writes
+`testboard.*` (default), `testboard_iso.*` (isolation variant) and
+`testboard_moat.*` (true-null variant).
 
 Sanity checks:
 
@@ -316,6 +484,8 @@ kicad-cli pcb export odb examples/testboard/testboard.kicad_pcb \
     -o examples/testboard/odb/testboard.zip
 kicad-cli pcb export odb examples/testboard/testboard_iso.kicad_pcb \
     -o examples/testboard/odb/testboard_iso.zip
+kicad-cli pcb export odb examples/testboard/testboard_moat.kicad_pcb \
+    -o examples/testboard/odb/testboard_moat.zip
 ```
 
 A directory tree is also possible for debugging:
@@ -345,6 +515,7 @@ steps/pcb/profile                          board outline (100 x 80 mm)
 steps/pcb/layers/f.cu/features             33 features: 13 lines + 20 pads/vias
                                             (testboard_iso: 34, +1 netless island surface)
 steps/pcb/layers/b.cu/features              7 features: 6 via pads + 1 plane surface
+                                            (testboard_moat: 10, +4 surface frame pieces)
 steps/pcb/layers/f.mask/features           14 pad openings
 steps/pcb/layers/f.paste/features          14 paste openings
 steps/pcb/layers/edge.cuts/features         4 outline lines

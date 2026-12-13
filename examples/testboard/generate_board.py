@@ -8,6 +8,8 @@ library, the KiCad 9 project and board files in this directory:
     testboard.kicad_pcb
     testboard_iso.kicad_pro        (isolation-control variant)
     testboard_iso.kicad_pcb
+    testboard_moat.kicad_pro       (true-null variant: plane moat under the island)
+    testboard_moat.kicad_pcb
 
 The default board is intentionally simple so that it can be simulated
 end-to-end: four straight top-layer traces run over a solid bottom-layer
@@ -18,6 +20,12 @@ The ``_iso`` variant is identical except for an unconnected 6 x 6 mm F.Cu
 copper island at (70, -55) ODB++ coordinates (KiCad y = 55).  The island has
 no net, no via and no path to the ground plane, so it is the observation probe
 of the isolation null-control experiment.
+
+The ``_moat`` variant keeps that island *and* removes the B.Cu ground plane
+from under and around it: a 14 x 14 mm opening (the 6 x 6 mm island plus a
+4 mm margin on every side) is cut out of the plane.  The island therefore
+floats over bare FR-4, and the only remaining coupling path is fringe field to
+the distant plane edge.  That makes it the true near-zero null control.
 
 Run with the project venv:
 
@@ -100,6 +108,15 @@ PLANE_INSET = 0.3
 # (y down); the ODB++ export places it at (70, -55).
 ISO_CENTER = (70.0, 55.0)
 ISO_SIZE = 6.0
+
+# Moat variant: cut the B.Cu plane away under/around the island.  The opening is
+# the island plus a 4 mm margin on every edge (a 14 x 14 mm square centred on
+# the same point).  The moat spans x = 63..77, y = 48..62 in KiCad coordinates,
+# well clear of the traces (which end at y = 16) and the board edge (0.3 mm
+# inset), so the traces' return path is untouched.
+MOAT_MARGIN = 4.0
+MOAT_HALF = ISO_SIZE / 2.0 + MOAT_MARGIN
+MOAT_CENTER = ISO_CENTER
 
 NET_GND = 1
 NET_SIG = {name: 2 + i for i, name in enumerate(TRACE_NETS)}
@@ -326,6 +343,57 @@ def gr_poly_rect(
     )
 
 
+def ground_zone_rect(
+    start: tuple[float, float],
+    end: tuple[float, float],
+    tag: str,
+    priority: int | None = None,
+) -> str:
+    """Emit one solid B.Cu GND zone covering the rectangle *start*-*end*."""
+    pts = (
+        f"(xy {num(start[0])} {num(start[1])}) "
+        f"(xy {num(end[0])} {num(start[1])}) "
+        f"(xy {num(end[0])} {num(end[1])}) "
+        f"(xy {num(start[0])} {num(end[1])})"
+    )
+    header = [
+        "(zone",
+        indent(f"(net {NET_GND})", 1),
+        indent('(net_name "GND")', 1),
+        indent('(layer "B.Cu")', 1),
+        indent(f'(uuid "{uid(tag)}")', 1),
+        indent("(hatch edge 0.5)", 1),
+    ]
+    if priority is not None:
+        header.append(indent(f"(priority {priority})", 1))
+    return "\n".join(
+        [
+            *header,
+            indent("(connect_pads", 1),
+            indent("(clearance 0.5)", 2),
+            indent(")", 1),
+            indent("(min_thickness 0.25)", 1),
+            indent("(filled_areas_thickness no)", 1),
+            indent("(fill yes", 1),
+            indent("(thermal_gap 0.5)", 2),
+            indent("(thermal_bridge_width 0.5)", 2),
+            indent(")", 1),
+            indent("(polygon", 1),
+            indent("(pts", 2),
+            indent(f"{pts}", 3),
+            indent(")", 2),
+            indent(")", 1),
+            indent("(filled_polygon", 1),
+            indent('(layer "B.Cu")', 2),
+            indent("(pts", 2),
+            indent(f"{pts}", 3),
+            indent(")", 2),
+            indent(")", 1),
+            ")",
+        ]
+    )
+
+
 def edge_line(
     start: tuple[float, float],
     end: tuple[float, float],
@@ -352,7 +420,7 @@ def edge_line(
 # ---------------------------------------------------------------------------
 
 
-def build_pcb(iso: bool = False) -> str:
+def build_pcb(iso: bool = False, moat: bool = False) -> str:
     # --- footprints -------------------------------------------------------
     j1_pads = [
         pad(
@@ -495,41 +563,28 @@ def build_pcb(iso: bool = False) -> str:
     y0 = PLANE_INSET
     x1 = BOARD_W - PLANE_INSET
     y1 = BOARD_H - PLANE_INSET
-    plane_pts = (
-        f"(xy {num(x0)} {num(y0)}) (xy {num(x1)} {num(y0)}) "
-        f"(xy {num(x1)} {num(y1)}) (xy {num(x0)} {num(y1)})"
-    )
-    zone = "\n".join(
-        [
-            "(zone",
-            indent(f"(net {NET_GND})", 1),
-            indent('(net_name "GND")', 1),
-            indent('(layer "B.Cu")', 1),
-            indent(f'(uuid "{uid("gnd-plane")}")', 1),
-            indent("(hatch edge 0.5)", 1),
-            indent("(connect_pads", 1),
-            indent("(clearance 0.5)", 2),
-            indent(")", 1),
-            indent("(min_thickness 0.25)", 1),
-            indent("(filled_areas_thickness no)", 1),
-            indent("(fill yes", 1),
-            indent("(thermal_gap 0.5)", 2),
-            indent("(thermal_bridge_width 0.5)", 2),
-            indent(")", 1),
-            indent("(polygon", 1),
-            indent("(pts", 2),
-            indent(f"{plane_pts}", 3),
-            indent(")", 2),
-            indent(")", 1),
-            indent("(filled_polygon", 1),
-            indent('(layer "B.Cu")', 2),
-            indent("(pts", 2),
-            indent(f"{plane_pts}", 3),
-            indent(")", 2),
-            indent(")", 1),
-            ")",
+    # The default/iso board has one solid plane.  The moat variant splits it
+    # into four abutting GND zones that tile the same rectangle except for a
+    # 14 x 14 mm opening centred on the island.  Splitting (rather than relying
+    # on a zone cutout) is deliberate: KiCad exports a cutout as one *fractured*
+    # contour with a zero-width slit, and openEMC's EM extraction drops
+    # explicitly-marked holes inside a surface.  Four simple rectangular
+    # surfaces survive the ODB++ -> EM path unambiguously.
+    if moat:
+        mx0 = MOAT_CENTER[0] - MOAT_HALF
+        mx1 = MOAT_CENTER[0] + MOAT_HALF
+        my0 = MOAT_CENTER[1] - MOAT_HALF
+        my1 = MOAT_CENTER[1] + MOAT_HALF
+        # Distinct priorities keep KiCad DRC happy about the abutting zone
+        # boundaries (same-priority intersecting zones are an error).
+        zones = [
+            ground_zone_rect((x0, y0), (x1, my0), "gnd-plane-top", 4),
+            ground_zone_rect((x0, my1), (x1, y1), "gnd-plane-bottom", 3),
+            ground_zone_rect((x0, my0), (mx0, my1), "gnd-plane-left", 1),
+            ground_zone_rect((mx1, my0), (x1, my1), "gnd-plane-right", 2),
         ]
-    )
+    else:
+        zones = [ground_zone_rect((x0, y0), (x1, y1), "gnd-plane")]
 
     # --- assemble ---------------------------------------------------------
     nets = "\n".join(
@@ -622,7 +677,7 @@ def build_pcb(iso: bool = False) -> str:
     )
 
     extra_copper: list[str] = []
-    if iso:
+    if iso or moat:
         half = ISO_SIZE / 2.0
         extra_copper.append(
             gr_poly_rect(
@@ -656,7 +711,7 @@ def build_pcb(iso: bool = False) -> str:
             *vias,
             *segments,
             *extra_copper,
-            zone,
+            *zones,
         ]
     )
 
@@ -738,6 +793,8 @@ def main() -> None:
     pro_path = here / "testboard.kicad_pro"
     iso_pcb_path = here / "testboard_iso.kicad_pcb"
     iso_pro_path = here / "testboard_iso.kicad_pro"
+    moat_pcb_path = here / "testboard_moat.kicad_pcb"
+    moat_pro_path = here / "testboard_moat.kicad_pro"
 
     pcb_path.write_text(build_pcb(), encoding="utf-8")
     pro_path.write_text(
@@ -755,6 +812,15 @@ def main() -> None:
     )
     print(f"wrote {iso_pcb_path}")
     print(f"wrote {iso_pro_path}")
+
+    moat_pcb_path.write_text(build_pcb(moat=True), encoding="utf-8")
+    moat_pro_path.write_text(
+        json.dumps(build_project("testboard_moat.kicad_pro"), indent=2, sort_keys=True)
+        + "\n",
+        encoding="utf-8",
+    )
+    print(f"wrote {moat_pcb_path}")
+    print(f"wrote {moat_pro_path}")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "name": "moat-control-island",
+  "notes": "CONTROL C (true-null control): identical ESD injection on the J1 SIG1 launch pad and observation probe on the same floating, netless F.Cu island at (70, -55) mm as CONTROL B, but the B.Cu plane is cut away under and around the island (a 14 x 14 mm opening, i.e. the 6 x 6 mm island plus a 4 mm margin on every side). The island therefore floats over bare FR-4 and the only remaining coupling path is fringe field to the distant plane edge. Board: examples/testboard/odb/testboard_moat.zip (regenerate with kicad-cli from testboard_moat.kicad_pcb).",
+  "board": "examples/testboard/odb/testboard_moat.zip",
+  "workflow": "esd_bounce",
+  "regions": [
+    {
+      "name": "ESD_IN",
+      "kind": "injection",
+      "x": 5.0,
+      "y": -10.0,
+      "layer": "F.Cu",
+      "radius": 0.5
+    },
+    {
+      "name": "ISLAND_PROBE",
+      "kind": "observation",
+      "x": 70.0,
+      "y": -55.0,
+      "layer": "F.Cu",
+      "radius": 0.5
+    }
+  ],
+  "em": {
+    "cell_size_mm": 1.5,
+    "padding_mm": 5.0,
+    "fmax_hz": 10000000000.0,
+    "region_mm": [0.0, -60.0, 75.0, -5.0],
+    "end_time_s": 5e-09,
+    "num_threads": 4,
+    "timeout_s": 900.0,
+    "verbose": 2
+  },
+  "spice": {
+    "voltage_kv": 4.0
+  }
+}
