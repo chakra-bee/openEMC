@@ -284,6 +284,7 @@ class Polygon:
 
 @dataclass(frozen=True)
 class LineSegment:
+
     """Straight segment from the previous contour point to :attr:`end`."""
 
     end: Point
@@ -327,6 +328,34 @@ def _arc_sweep(start: Point, seg: ArcSegment) -> tuple[float, float]:
     return a0, delta
 
 
+#: Tolerance for "same point" comparisons, in millimetres (1 nanometre).
+_POINT_EPS = 1e-9
+
+
+def _points_equal(a: Point, b: Point) -> bool:
+    return abs(a.x - b.x) <= _POINT_EPS and abs(a.y - b.y) <= _POINT_EPS
+
+
+def _drop_zero_length_segments(
+    start: Point, segments: list[ContourSegment]
+) -> list[ContourSegment]:
+    """Remove segments that do not move away from their predecessor's end.
+
+    Some exporters emit zero-length segments (e.g. an ``OS`` contour point
+    that repeats the ``OB`` start point). They carry no geometry and only
+    produce duplicate vertices downstream.
+    """
+
+    kept: list[ContourSegment] = []
+    current = start
+    for segment in segments:
+        if _points_equal(current, segment.end):
+            continue
+        kept.append(segment)
+        current = segment.end
+    return kept
+
+
 @dataclass
 class Contour:
     """A closed ODB++ contour made of line and arc segments.
@@ -338,6 +367,9 @@ class Contour:
     start: Point
     segments: list[ContourSegment] = field(default_factory=list)
     is_hole: bool = False
+
+    def __post_init__(self) -> None:
+        self.segments = _drop_zero_length_segments(self.start, self.segments)
 
     def points(self) -> tuple[Point, ...]:
         result = [self.start]
@@ -967,13 +999,22 @@ class Board:
 
     @property
     def board_thickness(self) -> float:
-        """Sum of known layer thicknesses in millimetres (0 if none known)."""
+        """Sum of known physical layer thicknesses in millimetres (0 if unknown).
 
-        return sum(layer.thickness for layer in self.stackup if layer.thickness)
+        Non-physical rows (drill, component, documentation layers) are
+        excluded: including a DRILL row would double-count the core if an
+        exporter ever attached a thickness to it.
+        """
+
+        return sum(
+            layer.thickness
+            for layer in self.stackup
+            if layer.thickness and not layer.is_drill
+        )
 
     @property
     def has_thickness_data(self) -> bool:
-        return any(layer.thickness for layer in self.stackup)
+        return any(layer.thickness and not layer.is_drill for layer in self.stackup)
 
     def iter_features(self) -> Iterator[tuple[str, Feature]]:
         for name, copper_layer in self.copper_layers.items():
