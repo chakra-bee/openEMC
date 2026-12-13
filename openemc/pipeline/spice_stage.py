@@ -255,7 +255,11 @@ def _safe_name(name: str) -> str:
 def _public_subcircuit_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
     """Drop the fitted model objects, keeping JSON-friendly provenance."""
 
-    return {key: value for key, value in metadata.items() if key not in ("z11_model", "z21_model")}
+    return {
+        key: value
+        for key, value in metadata.items()
+        if key not in ("z11_model", "z21_model", "probe_models")
+    }
 
 
 def run_esd_stage(
@@ -366,6 +370,142 @@ def run_esd_stage(
     )
 
 
+def run_multi_probe_stage(
+    em_result: Any,
+    spice_options: Mapping[str, Any] | None = None,
+    *,
+    runner: Any,
+    out_dir: str | Path,
+    fmax_hz: float | None = None,
+    board_name: str = "board",
+    title: str | None = None,
+) -> SpiceStageResult:
+    """Build one multi-observation deck and run the ESD gun through ngspice.
+
+    The input is a **single forward** ``EmResult``-like object: one excitation
+    port and N observation ports recorded in the same FDTD run.  The board
+    subcircuit fits ``Z11`` once and one transfer per probe, then exposes N
+    probe output pairs.  The reverse excitation and ``Z22`` are deliberately
+    not required (documented ideal-sense-probe limitation); the response map is
+    the forward transfer from the strike current to each probe.
+
+    Returns a :class:`SpiceStageResult` whose metadata carries the per-probe
+    node mapping under ``metadata["multi_probe"]["probe_nodes"]``.
+    """
+
+    directory = Path(out_dir).expanduser()
+    directory.mkdir(parents=True, exist_ok=True)
+    gun, gun_metadata = gun_from_options(spice_options)
+    component_warnings: list[str] = []
+    components = parse_components(
+        (spice_options or {}).get("components"), warnings=component_warnings
+    )
+    if component_warnings:
+        warnings.warn("; ".join(component_warnings), UserWarning, stacklevel=2)
+
+    subcircuit_text, subcircuit_metadata = build_board_subcircuit(
+        em_result,
+        fmax=fmax_hz,
+        out_dir=directory,
+        weighted=bool((spice_options or {}).get("fit_weighted", False)),
+        multi_probe=True,
+    )
+    ports = sorted(
+        (
+            port
+            for port in getattr(em_result, "ports", ())
+            if not getattr(port, "is_source", False)
+        ),
+        key=lambda port: int(port.number),
+    )
+    if not ports:
+        raise ValueError("multi-observation SPICE stage needs at least one probe port")
+
+    probe_nodes: dict[str, str] = {}
+    probe_entries: list[dict[str, Any]] = []
+    for port in ports:
+        label = str(getattr(port, "name", None) or f"P{int(port.number)}")
+        key = label
+        if key in probe_nodes:
+            key = f"{label}_{int(port.number)}"
+        node = f"prb{int(port.number)}"
+        probe_nodes[key] = node
+        probe_entries.append(
+            {
+                "port": int(port.number),
+                "name": label,
+                "net": getattr(port, "net", None),
+                "node": node,
+                "probe_key": key,
+            }
+        )
+
+    deck_options = EsdDeckOptions(v0_v=gun.v0_v)
+    deck_text = build_esd_deck(
+        subcircuit_text,
+        gun=gun,
+        options=deck_options,
+        components=components,
+        title=title,
+        probe_nodes=probe_nodes,
+    )
+    result = runner.run(deck_text, directory)
+
+    count = 1 + len(probe_nodes)
+    touchstone_path = directory / f"{_safe_name(board_name)}.s{count}p"
+    try:
+        em_result.to_touchstone(touchstone_path)
+        touchstone_text = touchstone_path.read_text(encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001 - the Touchstone is provenance only
+        touchstone_text = (
+            f"# forward-only multi-observation result; Touchstone export skipped: {exc}\n"
+        )
+        touchstone_path.write_text(touchstone_text, encoding="utf-8")
+
+    overlay = build_overlay(
+        components,
+        inj_node=deck_options.inj_node,
+        ref_node=deck_options.ref_node,
+        probe_node=deck_options.probe_node,
+        probe_nodes=probe_nodes,
+    )
+    public_fit = _public_subcircuit_metadata(subcircuit_metadata)
+    component_metadata = {
+        "count": len(components),
+        "items": [component.as_metadata() for component in components],
+        "deck_lines": list(overlay.lines),
+        "board_nodes": {
+            "injection": overlay.inj_board_node,
+            "probes": {name: node for name, node in overlay.probe_board_nodes},
+        },
+        "warnings": component_warnings,
+    }
+    metadata = {
+        "gun": gun_metadata,
+        "subcircuit": public_fit,
+        "components": component_metadata,
+        "multi_probe": {
+            "probe_count": len(probe_nodes),
+            "fdtd_runs": 1,
+            "formulation": "forward-only Z11 + Zk1",
+            "probe_nodes": probe_entries,
+        },
+    }
+    return SpiceStageResult(
+        result=result,
+        gun=gun,
+        gun_metadata=gun_metadata,
+        deck_text=deck_text,
+        subcircuit_text=subcircuit_text,
+        subcircuit_metadata=public_fit,
+        touchstone_text=touchstone_text,
+        touchstone_path=touchstone_path,
+        directory=directory,
+        metadata=metadata,
+        components=tuple(components),
+    )
+
+
 __all__ = [
     "DEFAULT_PROBE_NODE",
     "DEFAULT_VOLTAGE_KV",
@@ -374,4 +514,5 @@ __all__ = [
     "bounce_metrics",
     "gun_from_options",
     "run_esd_stage",
+    "run_multi_probe_stage",
 ]

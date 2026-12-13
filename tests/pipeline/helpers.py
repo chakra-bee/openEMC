@@ -83,6 +83,63 @@ def make_fake_em_result(
     return EmResult(ports=ports, metadata={"fake": True}, wall_time_s=0.01)
 
 
+def make_fake_multi_em_result(
+    *,
+    probe_count: int = 2,
+    source_peak_v: float = 1.0,
+    probe_peak_v: float = 1.0e-3,
+    duration_s: float = 12.0e-9,
+    samples: int = 1201,
+) -> EmResult:
+    """Build a one-excitation, many-observation synthetic :class:`EmResult`."""
+
+    time = np.linspace(0.0, duration_s, samples)
+    source = source_peak_v * np.exp(-(((time - 2.0e-9) / 0.5e-9) ** 2))
+    freq = np.linspace(1.0e6, 5.0e9, 101)
+    source_spectrum = np.ones_like(freq, dtype=complex)
+    ports = [
+        PortResult(
+            number=1,
+            name="INJ1",
+            kind="excite",
+            net="SIG1",
+            layer="F.CU",
+            reference_ohm=50.0,
+            time_s=time,
+            voltage_v=source,
+            current_a=source / 50.0,
+            freq_hz=freq,
+            voltage_f=source_spectrum,
+            current_f=source_spectrum / 50.0,
+            incident_f=source_spectrum,
+            reflected_f=np.zeros_like(source_spectrum),
+        )
+    ]
+    for index in range(probe_count):
+        number = index + 2
+        voltage = probe_peak_v * np.exp(
+            -(((time - 2.0e-9 - 1.0e-9 * (index + 1)) / 1.0e-9) ** 2)
+        )
+        spectrum = source_spectrum * (probe_peak_v * (index + 1))
+        ports.append(
+            PortResult(
+                number=number,
+                name=f"PROBE{index + 1}",
+                kind="probe",
+                net="GND" if index == 0 else "SIG2",
+                layer="B.CU" if index == 0 else "F.CU",
+                reference_ohm=50.0,
+                time_s=time,
+                voltage_v=voltage,
+                current_a=voltage / 50.0,
+                freq_hz=freq,
+                voltage_f=spectrum,
+                current_f=spectrum / 50.0,
+            )
+        )
+    return EmResult(ports=tuple(ports), metadata={"fake": True}, wall_time_s=0.01)
+
+
 def make_fake_spice_result(
     *,
     bounce_peak_v: float = -2.5e-1,
@@ -137,6 +194,70 @@ def make_fake_spice_stage_result(
         touchstone_path=target / "board.s2p",
         directory=target,
         metadata={"gun": gun_metadata, "subcircuit": {"strategy": "vectorfit"}},
+    )
+
+
+def make_fake_multiprobe_spice_stage_result(
+    em_result: EmResult,
+    options: dict | None = None,
+    *,
+    directory: Path | None = None,
+) -> SpiceStageResult:
+    """Build a multi-observation :class:`SpiceStageResult` without ngspice."""
+
+    spice_options = dict(options or {})
+    gun, gun_metadata = gun_from_options(spice_options)
+    target = Path(directory) if directory is not None else Path("fake_multiprobe_spice")
+    time = np.linspace(0.0, 150.0e-9, 1501)
+    variables: dict[str, np.ndarray] = {
+        "v(inj)": np.exp(-time / 30.0e-9),
+        "i(vgsense)": np.zeros_like(time),
+    }
+    probe_entries = []
+    for port in em_result.ports:
+        if port.is_source:
+            continue
+        node = f"prb{port.number}"
+        amplitude = -0.2 / (port.number - 1)
+        variables[f"v({node})"] = amplitude * np.exp(
+            -(((time - 1.2e-9) / 0.35e-9) ** 2)
+        ) + 0.01 * np.exp(-time / 30.0e-9)
+        probe_entries.append(
+            {
+                "port": int(port.number),
+                "name": port.name,
+                "net": port.net,
+                "node": node,
+                "probe_key": port.name,
+            }
+        )
+    result = SpiceResult(
+        time_s=time,
+        variables=variables,
+        metadata={"fake": True},
+        plotname="Transient Analysis",
+        scale_name="time",
+        wall_time_s=0.02,
+    )
+    return SpiceStageResult(
+        result=result,
+        gun=gun,
+        gun_metadata=gun_metadata,
+        deck_text="* fake multi-probe ESD deck\n.tran 20p 150n uic\n",
+        subcircuit_text=".SUBCKT OPENEMC_BOARD inj ref prb2 pref2 prb3 pref3\n.ENDS\n",
+        subcircuit_metadata={"strategy": "vectorfit", "multi_probe": True},
+        touchstone_text="# fake 3-port Touchstone\n",
+        touchstone_path=target / "board.s3p",
+        directory=target,
+        metadata={
+            "gun": gun_metadata,
+            "subcircuit": {"strategy": "vectorfit", "multi_probe": True},
+            "multi_probe": {
+                "probe_count": len(probe_entries),
+                "fdtd_runs": 1,
+                "probe_nodes": probe_entries,
+            },
+        },
     )
 
 

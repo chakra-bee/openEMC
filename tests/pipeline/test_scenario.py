@@ -75,6 +75,31 @@ def test_scenario_component_overlay_roundtrips() -> None:
     assert restored.spice["components"][1]["config"] == "series"
 
 
+def test_multiprobe_scenario_roundtrips_probes_and_differential_pairs() -> None:
+    scenario = Scenario(
+        name="multiprobe-roundtrip",
+        board="examples/testboard/odb/testboard.zip",
+        workflow="multi_probe",
+        regions=[{"name": "STRIKE", "kind": "injection", "x": 5.0, "y": -10.0}],
+        probes=[{"name": "MID_GND", "kind": "probe", "x": 50.0, "y": -40.0}],
+        differential_pairs=[
+            {
+                "name": "U1_SIG1_SIG2",
+                "layer": "F.CU",
+                "a": {"x": 95.6, "y": -10.0},
+                "b": {"x": 95.6, "y": -12.0},
+            }
+        ],
+    )
+
+    restored = Scenario.from_json(scenario.to_json())
+
+    assert restored == scenario
+    assert restored.workflow == "multi_probe"
+    assert restored.probes[0]["name"] == "MID_GND"
+    assert restored.differential_pairs[0]["layer"] == "F.CU"
+
+
 def test_scenario_accepts_viewer_payload() -> None:
     payload = {
         "board": "examples/testboard/odb/testboard.zip",

@@ -33,7 +33,13 @@ from .excitation import (
     iec_esd_pulse,
 )
 from .mesh import MeshOptions, MeshPlan, MeshStats, apply_mesh, mesh_for, stability_timestep_s
-from .ports import Patch, Port, ports_from_points, ports_from_regions
+from .ports import (
+    Patch,
+    Port,
+    ports_from_differential_pairs,
+    ports_from_points,
+    ports_from_regions,
+)
 from .results import EmResult, PortResult
 from .runner import (
     EmRunnerError,
@@ -67,6 +73,7 @@ __all__ = [
     "gaussian_pulse",
     "iec_esd_pulse",
     "mesh_for",
+    "ports_from_differential_pairs",
     "ports_from_points",
     "ports_from_regions",
     "render_runner_script",

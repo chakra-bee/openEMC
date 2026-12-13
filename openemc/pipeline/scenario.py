@@ -52,9 +52,9 @@ from typing import Any, Literal
 SCENARIO_VERSION = 1
 
 #: Supported end-to-end workflows.
-WORKFLOWS = ("esd_bounce", "signaling")
+WORKFLOWS = ("esd_bounce", "signaling", "multi_probe")
 
-Workflow = Literal["esd_bounce", "signaling"]
+Workflow = Literal["esd_bounce", "signaling", "multi_probe"]
 
 #: JSON file suffix used by :meth:`Scenario.save`.
 SCENARIO_SUFFIX = ".json"
@@ -98,22 +98,36 @@ class Scenario:
     regions:
         Region dictionaries produced by the viewer (``name``, ``kind``,
         ``x``, ``y`` in mm plus optional layer/net/radius/... metadata).
+    probes:
+        Additional probe-region dictionaries for the ``multi_probe`` workflow.
+        They are appended to :attr:`regions` when ports are derived, so a
+        multi-observation scenario can keep its strike in ``regions`` and list
+        many observations here.
+    differential_pairs:
+        Same-layer pad pairs turned into horizontal differential ports for the
+        ``multi_probe`` workflow.  Each entry is a mapping with ``name``,
+        optional ``kind`` (default ``probe``), optional ``layer`` and two
+        endpoints (``a``/``b`` or ``pins``); see
+        :func:`openemc.em.ports.ports_from_differential_pairs`.
     workflow:
-        ``"esd_bounce"`` (M1/M2: source/probe transient coupling) or
-        ``"signaling"`` (M4: driver/EMI workflow).  Only the ESD/signaling
-        distinction is declared now; workflow-specific plumbing lands with M2/M4.
+        ``"esd_bounce"`` (M1/M2: source/probe transient coupling),
+        ``"signaling"`` (M4: driver/EMI workflow) or ``"multi_probe"`` (M3.6:
+        one strike, many observations / differential pin pairs in one FDTD run).
     em:
         Sparse :class:`openemc.em.runner.RunOptions` overrides (millimetres,
         hertz, seconds where applicable).
     spice:
-        Sparse ``esd_bounce`` SPICE options: gun voltage, IEC overrides and the
-        optional M3 ``components`` overlay; see the module docstring.
+        Sparse ``esd_bounce``/``multi_probe`` SPICE options: gun voltage, IEC
+        overrides and the optional M3 ``components`` overlay; see the module
+        docstring.
     name, notes:
         Human-readable identification and free-form notes.
     """
 
     board: str = ""
     regions: list[dict[str, Any]] = field(default_factory=list)
+    probes: list[dict[str, Any]] = field(default_factory=list)
+    differential_pairs: list[dict[str, Any]] = field(default_factory=list)
     workflow: Workflow = "esd_bounce"
     em: dict[str, Any] = field(default_factory=dict)
     spice: dict[str, Any] = field(default_factory=dict)
@@ -131,11 +145,20 @@ class Scenario:
             )
         if self.workflow not in WORKFLOWS:
             raise ValueError(f"workflow must be one of {WORKFLOWS}, got {self.workflow!r}")
-        for index, region in enumerate(self.regions):
-            if not isinstance(region, dict):
-                raise TypeError(f"region {index} must be a dictionary, got {type(region).__name__}")
-            if "x" not in region or "y" not in region:
-                raise ValueError(f"region {index} is missing required x/y coordinates")
+        for label, collection in (("region", self.regions), ("probe", self.probes)):
+            for index, region in enumerate(collection):
+                if not isinstance(region, dict):
+                    raise TypeError(
+                        f"{label} {index} must be a dictionary, got {type(region).__name__}"
+                    )
+                if "x" not in region or "y" not in region:
+                    raise ValueError(f"{label} {index} is missing required x/y coordinates")
+        for index, pair in enumerate(self.differential_pairs):
+            if not isinstance(pair, dict):
+                raise TypeError(
+                    f"differential pair {index} must be a dictionary, got "
+                    f"{type(pair).__name__}"
+                )
 
     # -- paths -----------------------------------------------------------
     def resolved_board(self, base: str | Path | None = None) -> Path:
@@ -198,6 +221,10 @@ class Scenario:
             "board": self.board,
             "workflow": self.workflow,
             "regions": json.loads(json.dumps(self.regions, default=_json_default)),
+            "probes": json.loads(json.dumps(self.probes, default=_json_default)),
+            "differential_pairs": json.loads(
+                json.dumps(self.differential_pairs, default=_json_default)
+            ),
             "em": json.loads(json.dumps(self.em, default=_json_default)),
             "spice": json.loads(json.dumps(self.spice, default=_json_default)),
         }
@@ -215,11 +242,19 @@ class Scenario:
             raise TypeError("scenario data must be a mapping")
         board = data.get("board") or ""
         regions = data.get("regions") or []
+        probes = data.get("probes") or []
+        differential_pairs = data.get("differential_pairs") or []
         if not isinstance(regions, list):
             raise TypeError("scenario regions must be a list")
+        if not isinstance(probes, list):
+            raise TypeError("scenario probes must be a list")
+        if not isinstance(differential_pairs, list):
+            raise TypeError("scenario differential_pairs must be a list")
         return cls(
             board=str(board),
             regions=[dict(region) for region in regions],
+            probes=[dict(probe) for probe in probes],
+            differential_pairs=[dict(pair) for pair in differential_pairs],
             workflow=str(data.get("workflow") or "esd_bounce"),  # type: ignore[arg-type]
             em=dict(data.get("em") or {}),
             spice=dict(data.get("spice") or {}),

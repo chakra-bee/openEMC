@@ -6,7 +6,7 @@ import pytest
 
 from openemc.board import regions_from_points
 from openemc.board.stackup import Stackup
-from openemc.em.ports import ports_from_regions
+from openemc.em.ports import ports_from_differential_pairs, ports_from_regions
 from openemc.em.runner import (
     EmRunnerError,
     Runner,
@@ -93,6 +93,50 @@ def test_runner_generates_self_contained_script(
     assert spec.counts["ports"] == 2
     assert plan.stats.n_cells > 0
     assert config["meta"]["region_mm"] == [0.0, -50.0, 55.0, -5.0]
+
+
+def test_generate_defines_all_observation_ports_in_one_run(
+    board: Board, stackup: Stackup, tmp_path
+) -> None:
+    regions = regions_from_points(
+        board,
+        [
+            ("SRC", "injection", 5.0, -10.0),
+            ("PROBE1", "observation", 50.0, -40.0),
+            ("PROBE2", "observation", 10.0, -18.0),
+        ],
+        stackup=stackup,
+    )
+    ports = ports_from_regions(board, stackup, regions)
+    ports.extend(
+        ports_from_differential_pairs(
+            board,
+            stackup,
+            [
+                {
+                    "name": "DIFF",
+                    "layer": "F.CU",
+                    "a": {"x": 95.6, "y": -10.0},
+                    "b": {"x": 95.6, "y": -12.0},
+                }
+            ],
+            start_number=len(ports) + 1,
+        )
+    )
+    options = RunOptions(
+        cell_size_mm=2.0,
+        region_mm=(0.0, -50.0, 100.0, -5.0),
+        end_time_s=3e-9,
+    )
+    runner = Runner(python="/nonexistent/python", scratch_root=tmp_path)
+    _generated, config, spec, _plan = runner.generate(
+        board, stackup, ports, options, run_dir=tmp_path / "multi"
+    )
+
+    assert [entry["number"] for entry in config["ports"]] == [1, 2, 3, 4]
+    assert [entry["excite"] for entry in config["ports"]] == [1.0, 0.0, 0.0, 0.0]
+    assert config["ports"][3]["topology"] == "differential"
+    assert spec.counts["ports"] == 4
 
 
 def test_render_runner_script_embeds_json_and_compiles() -> None:

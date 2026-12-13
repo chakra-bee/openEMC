@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -100,7 +101,17 @@ _LOCATION_ALIASES = {
 COMPONENT_CONFIGS = ("shunt", "series")
 
 #: Recognised component keys.
-COMPONENT_KEYS = ("refdes", "kind", "value", "at", "config", "net", "cap_pf", "esd_r_on")
+COMPONENT_KEYS = (
+    "refdes",
+    "kind",
+    "value",
+    "at",
+    "at_probe",
+    "config",
+    "net",
+    "cap_pf",
+    "esd_r_on",
+)
 
 #: SPICE-style magnitude prefixes (case sensitive: ``m`` milli, ``M`` mega).
 _PREFIXES: dict[str, float] = {
@@ -155,6 +166,7 @@ class Component:
     at: str
     config: str
     net: str | None = None
+    at_probe: str | None = None
     cap_pf: float | None = None
     esd_r_on: float | None = None
 
@@ -183,6 +195,7 @@ class Component:
             "value": float(self.value),
             "value_text": self.value_text,
             "at": self.at,
+            "at_probe": self.at_probe,
             "config": self.config,
             "net": self.net,
         }
@@ -202,6 +215,9 @@ class OverlayDeck:
     warnings: tuple[str, ...] = ()
     components: tuple[Component, ...] = ()
     save_vectors: tuple[str, ...] = ()
+    #: ``(probe_name, board_node)`` pairs for a multi-probe overlay.  Empty for
+    #: the historical single-probe path, where :attr:`probe_board_node` applies.
+    probe_board_nodes: tuple[tuple[str, str], ...] = ()
 
     @property
     def empty(self) -> bool:
@@ -374,6 +390,25 @@ def parse_components(
         value = parse_component_value(entry["value"], kind=kind)
         at = _normalise_location(entry.get("at"), index)
         config = _normalise_config(entry.get("config"), index)
+        at_probe = entry.get("at_probe")
+        at_probe = str(at_probe).strip() if at_probe is not None else None
+        if at_probe is not None:
+            if at != "probe":
+                if warnings is not None:
+                    warnings.append(
+                        f"component {index} ({refdes}): at_probe only applies to "
+                        "at='probe' and was ignored"
+                    )
+                at_probe = None
+            elif config != "shunt":
+                raise ValueError(
+                    f"component {index} ({refdes}): at_probe is only supported for "
+                    "config 'shunt'"
+                )
+            elif not at_probe:
+                raise ValueError(
+                    f"component {index} ({refdes}): at_probe must name a probe"
+                )
         if kind == "tvs" and config != "shunt":
             raise ValueError(
                 f"component {index} ({refdes}): a tvs must use config 'shunt'; "
@@ -406,6 +441,7 @@ def parse_components(
                 at=at,
                 config=config,
                 net=str(net) if net is not None else None,
+                at_probe=at_probe,
                 cap_pf=cap_pf,
                 esd_r_on=esd_r_on,
             )
@@ -480,18 +516,52 @@ def build_overlay(
     inj_node: str,
     ref_node: str,
     probe_node: str,
+    probe_nodes: Mapping[str, str] | None = None,
 ) -> OverlayDeck:
     """Return the netlist fragment and board-node mapping for *components*.
 
     ``inj_node`` is the gun's output node and ``probe_node`` the node where the
-    probe voltage is measured.  The board subcircuit is connected to
-    :attr:`OverlayDeck.inj_board_node` / :attr:`OverlayDeck.probe_board_node`.
-    With no components the mapping is the identity, so the default deck is
-    unchanged.
+    (default/first) probe voltage is measured.  The board subcircuit is
+    connected to :attr:`OverlayDeck.inj_board_node` /
+    :attr:`OverlayDeck.probe_board_node`.  With no components the mapping is
+    the identity, so the default deck is unchanged.
+
+    For a multi-probe deck, *probe_nodes* maps named probes to their
+    measurement nodes.  A component with ``at_probe`` attaches its shunt at the
+    named probe instead of the default one.
     """
 
     if not components:
-        return OverlayDeck(lines=(), inj_board_node=inj_node, probe_board_node=probe_node)
+        if probe_nodes is None:
+            return OverlayDeck(lines=(), inj_board_node=inj_node, probe_board_node=probe_node)
+        nodes = dict(probe_nodes)
+        if not nodes:
+            raise ValueError("probe_nodes must not be empty")
+        default_key = next(iter(nodes))
+        return OverlayDeck(
+            lines=(),
+            inj_board_node=inj_node,
+            probe_board_node=nodes[default_key],
+            probe_board_nodes=tuple(nodes.items()),
+        )
+
+    if probe_nodes is not None:
+        nodes = dict(probe_nodes)
+        if not nodes:
+            raise ValueError("probe_nodes must not be empty")
+        default_key = next(iter(nodes))
+        for component in components:
+            if component.at != "probe":
+                continue
+            key = component.at_probe or default_key
+            if key not in nodes:
+                raise ValueError(
+                    f"component {component.refdes}: at_probe {key!r} is not one of "
+                    f"the probe names {sorted(nodes)}"
+                )
+    else:
+        nodes = {None: probe_node}
+        default_key = None
 
     injection = [c for c in components if c.at == "injection"]
     probe = [c for c in components if c.at == "probe"]
@@ -505,13 +575,13 @@ def build_overlay(
     used: set[str] = set()
     save_vectors: list[str] = []
 
-    def chain(items: list[Component], label: str) -> str:
+    def chain(items: list[Component], label: str, measurement_node: str) -> str:
         """Emit a series chain and return the board-side node."""
 
-        current = inj_node if label == "inj" else probe_node
+        current = inj_node if label == "inj" else measurement_node
         # For the injection path the gun drives ``inj_node`` and the board is
         # the final node; for the probe path the board is the *first* node and
-        # ``probe_node`` is the measurement side, so the chain is written in
+        # the measurement node is the outer side, so the chain is written in
         # reverse.
         nodes = [f"{label}_b"] if len(items) == 1 else [f"{label}_b{i + 1}" for i in range(len(items))]
         if label == "inj":
@@ -520,15 +590,28 @@ def build_overlay(
                 lines.append(_line(component, name, current, target))
                 current = target
             return current
-        # probe: board node is nodes[0]; series elements run toward probe_node.
-        nodes.append(probe_node)
+        # probe: board node is nodes[0]; series elements run toward the
+        # measurement node.
+        nodes.append(measurement_node)
         for index, component in enumerate(items):
             name = _element_name(component, used)
             lines.append(_line(component, name, nodes[index], nodes[index + 1]))
         return nodes[0]
 
-    inj_board = chain(injection_series, "inj") if injection_series else inj_node
-    probe_board = chain(probe_series, "prb") if probe_series else probe_node
+    inj_board = chain(injection_series, "inj", inj_node) if injection_series else inj_node
+    probe_board_nodes: dict[str, str] = {}
+    for key, measurement_node in nodes.items():
+        if key is None:
+            label = "prb"
+        else:
+            safe = "".join(ch if ch.isalnum() else "_" for ch in str(key))
+            label = f"prb_{safe}"
+        series = [
+            c for c in probe_series if (c.at_probe or default_key) == key
+        ]
+        probe_board_nodes[key] = (
+            chain(series, label, measurement_node) if series else measurement_node
+        )
 
     def emit_shunt(component: Component, node: str) -> None:
         name = _element_name(component, used)
@@ -543,7 +626,8 @@ def build_overlay(
     for component in injection_shunt:
         emit_shunt(component, inj_board)
     for component in probe_shunt:
-        emit_shunt(component, probe_board)
+        key = component.at_probe or default_key
+        emit_shunt(component, probe_board_nodes[key])
 
     if len(injection_series) > 1:
         warnings.append(
@@ -555,13 +639,19 @@ def build_overlay(
             f"{len(probe_series)} series probe components form a chain between the "
             "board probe pin and the measurement node"
         )
+    default_board = probe_board_nodes[default_key]
     return OverlayDeck(
         lines=tuple(lines),
         inj_board_node=inj_board,
-        probe_board_node=probe_board,
+        probe_board_node=default_board,
         warnings=tuple(warnings),
         components=tuple(components),
         save_vectors=tuple(save_vectors),
+        probe_board_nodes=(
+            tuple((str(key), node) for key, node in probe_board_nodes.items())
+            if probe_nodes is not None
+            else ()
+        ),
     )
 
 

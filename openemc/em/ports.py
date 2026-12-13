@@ -17,8 +17,9 @@ normalised to :attr:`Port.resistance_ohm` (default 50 ohm).
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from openemc.board.geometry import trace_polylines
 from openemc.board.regions import Region, snap_point
@@ -29,6 +30,9 @@ Point3 = tuple[float, float, float]
 
 #: Port kinds understood by the runner and the FDTD script.
 PORT_KINDS = ("excite", "probe")
+
+#: Port topologies: a vertical trace-to-plane port or a horizontal pin pair.
+PORT_TOPOLOGIES = ("single-ended", "differential")
 
 #: Region kinds mapped to an excited port.
 EXCITE_REGION_KINDS = ("injection", "source", "excite")
@@ -44,6 +48,15 @@ MAX_PORT_SIZE_MM = 2.0
 
 #: Default copper-proximity tolerance for the reference-layer check, in mm.
 COPPER_TOLERANCE_MM = 0.05
+
+#: Shortest allowed differential pad-centre distance, in millimetres.
+MIN_DIFFERENTIAL_DISTANCE_MM = 0.3
+
+#: Longest allowed differential pad-centre distance, in millimetres.
+MAX_DIFFERENTIAL_DISTANCE_MM = 15.0
+
+#: Snap tolerance used when a differential pair endpoint omits its layer, mm.
+DIFFERENTIAL_SNAP_TOLERANCE_MM = 1.0
 
 
 @dataclass(frozen=True)
@@ -92,6 +105,14 @@ class Port:
         Copper layer forming the return conductor.
     patch:
         Copper patch added when the return conductor is synthesised.
+    direction:
+        Axis of the lumped element: ``"z"`` for the vertical trace-to-plane
+        ports used from M1, or ``"x"``/``"y"`` for a horizontal differential
+        pin-pair port.
+    differential:
+        True for a horizontal port spanning two pads on the same copper layer.
+        Its measured voltage is ``V(pin_a) - V(pin_b)``; it has no separate
+        reference layer or local patch.
     region:
         Original snapped region, for provenance.
     """
@@ -107,6 +128,7 @@ class Port:
     reference_layer: str | None = None
     patch: Patch | None = None
     direction: str = "z"
+    differential: bool = False
     region: Region | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -116,14 +138,29 @@ class Port:
             raise ValueError(f"unsupported port direction {self.direction!r}")
         if self.resistance_ohm <= 0.0:
             raise ValueError("port resistance must be positive")
-        if self.start_mm[2] == self.stop_mm[2]:
-            raise ValueError("port start and stop must differ in z")
+        if self.direction == "z":
+            if self.start_mm[2] == self.stop_mm[2]:
+                raise ValueError("port start and stop must differ in z")
+        else:
+            axis = 0 if self.direction == "x" else 1
+            if self.start_mm[axis] == self.stop_mm[axis]:
+                raise ValueError(
+                    f"a horizontal {self.direction}-port must differ along {self.direction}"
+                )
+            if self.start_mm[2] != self.stop_mm[2]:
+                raise ValueError("a horizontal differential port must stay on one layer (same z)")
 
     @property
     def excited(self) -> bool:
         """True when this port is driven by the FDTD source."""
 
         return self.kind == "excite"
+
+    @property
+    def topology(self) -> str:
+        """``"differential"`` for horizontal pin pairs, else ``"single-ended"``."""
+
+        return "differential" if self.differential else "single-ended"
 
     @property
     def excite_amplitude(self) -> float:
@@ -133,9 +170,16 @@ class Port:
 
     @property
     def span_mm(self) -> float:
-        """Vertical separation between the two conductors in millimetres."""
+        """Lumped-element length in millimetres.
 
-        return abs(self.stop_mm[2] - self.start_mm[2])
+        Vertical ports report the copper-to-copper z separation; a
+        differential pin pair reports the pad-centre distance (which is also
+        its electrical port length).
+        """
+
+        if self.direction == "z":
+            return abs(self.stop_mm[2] - self.start_mm[2])
+        return math.dist(self.start_mm, self.stop_mm)
 
     @property
     def size_mm(self) -> tuple[float, float]:
@@ -165,6 +209,8 @@ class Port:
             "start_mm": list(self.start_mm),
             "stop_mm": list(self.stop_mm),
             "direction": self.direction,
+            "topology": self.topology,
+            "differential": self.differential,
             "resistance_ohm": self.resistance_ohm,
             "excite": self.excite_amplitude,
             "net": self.net,
@@ -398,6 +444,193 @@ def ports_from_regions(
     return ports
 
 
+def _pair_endpoint(raw: object, label: str) -> tuple[float, float, str | None]:
+    """Parse one differential-pair endpoint into ``(x, y, layer)``."""
+
+    if isinstance(raw, Mapping):
+        try:
+            x = float(raw["x"])
+            y = float(raw["y"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"{label} must contain numeric x/y coordinates") from exc
+        layer = raw.get("layer")
+        return x, y, str(layer) if layer is not None else None
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        values = list(raw)
+        if len(values) < 2:
+            raise ValueError(f"{label} must be a mapping or an (x, y[, layer]) sequence")
+        try:
+            x = float(values[0])
+            y = float(values[1])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{label} must contain numeric x/y coordinates") from exc
+        layer = values[2] if len(values) > 2 else None
+        return x, y, str(layer) if layer is not None else None
+    raise TypeError(f"{label} must be a mapping or an (x, y[, layer]) sequence")
+
+
+def ports_from_differential_pairs(
+    board: Board,
+    stackup: Stackup,
+    pairs: Iterable[Mapping[str, Any]],
+    *,
+    resistance_ohm: float = DEFAULT_RESISTANCE_OHM,
+    min_distance_mm: float = MIN_DIFFERENTIAL_DISTANCE_MM,
+    max_distance_mm: float = MAX_DIFFERENTIAL_DISTANCE_MM,
+    copper_tolerance_mm: float = COPPER_TOLERANCE_MM,
+    start_number: int = 1,
+) -> list[Port]:
+    """Derive horizontal differential ports from same-layer pad pairs.
+
+    Each pair mapping describes two pad centres on **one** copper layer::
+
+        {"name": "U1_VDD_GND", "kind": "probe", "layer": "F.CU",
+         "a": {"x": 95.6, "y": -10.0},
+         "b": {"x": 95.6, "y": -12.0}}
+
+    ``pins`` may be used instead of ``a``/``b``; each endpoint is a mapping
+    with ``x``/``y`` (and optional ``layer``) or an ``(x, y[, layer])``
+    sequence.  When no layer is supplied the endpoints are snapped to copper
+    and required to land on the same layer.
+
+    The returned :class:`Port` is a horizontal lumped element on that layer.
+    Its ``direction`` is the dominant axis of the pad-centre vector and its
+    :attr:`Port.span_mm` is the pad-centre distance.  A differential port has
+    no reference layer or patch: its measurement is ``V(pin_a) - V(pin_b)``.
+
+    Raises
+    ------
+    ValueError
+        For mismatched layers, missing copper, or a pad distance outside
+        ``[min_distance_mm, max_distance_mm]``.
+    """
+
+    if min_distance_mm <= 0.0 or max_distance_mm <= min_distance_mm:
+        raise ValueError("differential distance bounds must satisfy 0 < min < max")
+    sheets = _layer_sheets(board, stackup)
+    if not sheets:
+        raise ValueError("board has no copper layers matched by the stackup")
+    canonical_by_fold = {name.casefold(): name for name in sheets}
+
+    ports: list[Port] = []
+    for index, raw_pair in enumerate(pairs):
+        if not isinstance(raw_pair, Mapping):
+            raise TypeError(f"differential pair {index} must be a mapping")
+        name = str(raw_pair.get("name") or f"DIFF{index + 1}")
+        kind = str(raw_pair.get("kind") or "probe")
+        if kind not in PORT_KINDS:
+            raise ValueError(
+                f"differential pair {name!r} kind must be one of {PORT_KINDS}, got {kind!r}"
+            )
+        endpoints = raw_pair.get("pins")
+        if endpoints is None:
+            endpoints = (raw_pair.get("a"), raw_pair.get("b"))
+        if not isinstance(endpoints, Sequence) or len(endpoints) != 2:
+            raise ValueError(f"differential pair {name!r} needs exactly two endpoints (pins/a+b)")
+        (xa, ya, layer_a), (xb, yb, layer_b) = (
+            _pair_endpoint(endpoints[0], f"differential pair {name!r} endpoint a"),
+            _pair_endpoint(endpoints[1], f"differential pair {name!r} endpoint b"),
+        )
+
+        explicit_layer = raw_pair.get("layer")
+        layer_candidates = [
+            str(value) for value in (explicit_layer, layer_a, layer_b) if value is not None
+        ]
+        if layer_candidates:
+            folded = {value.casefold() for value in layer_candidates}
+            if len(folded) != 1:
+                raise ValueError(
+                    f"differential pair {name!r} endpoints must be on the same layer; "
+                    f"got {layer_candidates}"
+                )
+            folded_layer = folded.pop()
+            if folded_layer not in canonical_by_fold:
+                raise ValueError(
+                    f"differential pair {name!r} layer {layer_candidates[0]!r} is not a "
+                    f"copper layer ({sorted(sheets)})"
+                )
+            layer = canonical_by_fold[folded_layer]
+        else:
+            snaps = []
+            for x, y, label in ((xa, ya, "a"), (xb, yb, "b")):
+                snap = snap_point(
+                    board,
+                    x,
+                    y,
+                    threshold=DIFFERENTIAL_SNAP_TOLERANCE_MM,
+                    stackup=stackup,
+                )
+                if snap is None or snap.layer is None:
+                    raise ValueError(
+                        f"differential pair {name!r} endpoint {label} at "
+                        f"({x:.3f}, {y:.3f}) mm does not lie on copper"
+                    )
+                snaps.append(snap)
+            if snaps[0].layer.casefold() != snaps[1].layer.casefold():
+                raise ValueError(
+                    f"differential pair {name!r} endpoints snapped to different layers "
+                    f"({snaps[0].layer!r} and {snaps[1].layer!r})"
+                )
+            layer = canonical_by_fold[snaps[0].layer.casefold()]
+            # Use the snapped pad/trace points so a slightly-off pick still
+            # produces a valid same-layer port.
+            xa, ya = snaps[0].x, snaps[0].y
+            xb, yb = snaps[1].x, snaps[1].y
+
+        for x, y, label in ((xa, ya, "a"), (xb, yb, "b")):
+            if not _copper_at(board, layer, x, y, stackup, copper_tolerance_mm):
+                raise ValueError(
+                    f"differential pair {name!r} endpoint {label} at ({x:.3f}, {y:.3f}) mm "
+                    f"does not lie on copper of layer {layer!r}"
+                )
+
+        distance = math.hypot(xb - xa, yb - ya)
+        if distance < min_distance_mm or distance > max_distance_mm:
+            raise ValueError(
+                f"differential pair {name!r} pad-centre distance {distance:.3f} mm is "
+                f"outside [{min_distance_mm:g}, {max_distance_mm:g}] mm"
+            )
+        direction = "x" if abs(xb - xa) >= abs(yb - ya) else "y"
+        z = sheets[layer]
+
+        net = raw_pair.get("net")
+        if net is None:
+            net_a = snap_point(
+                board, xa, ya, threshold=copper_tolerance_mm, layer=layer,
+                stackup=stackup, net_tolerance=copper_tolerance_mm,
+            )
+            net_b = snap_point(
+                board, xb, yb, threshold=copper_tolerance_mm, layer=layer,
+                stackup=stackup, net_tolerance=copper_tolerance_mm,
+            )
+            names = [
+                snap.net for snap in (net_a, net_b) if snap is not None and snap.net
+            ]
+            if len(names) == 2 and names[0] != names[1]:
+                net = f"{names[0]}-{names[1]}"
+            elif names:
+                net = names[0]
+
+        ports.append(
+            Port(
+                number=start_number + index,
+                name=name,
+                kind=kind,
+                start_mm=(xa, ya, z),
+                stop_mm=(xb, yb, z),
+                resistance_ohm=resistance_ohm,
+                net=str(net) if net is not None else None,
+                layer=layer,
+                reference_layer=None,
+                patch=None,
+                direction=direction,
+                differential=True,
+            )
+        )
+
+    return ports
+
+
 def ports_from_points(
     board: Board,
     stackup: Stackup,
@@ -446,13 +679,18 @@ def port_transit_time_s(port_a: Port, port_b: Port, epsilon_r: float = 1.0) -> f
 __all__ = [
     "COPPER_TOLERANCE_MM",
     "DEFAULT_RESISTANCE_OHM",
+    "DIFFERENTIAL_SNAP_TOLERANCE_MM",
     "EXCITE_REGION_KINDS",
+    "MAX_DIFFERENTIAL_DISTANCE_MM",
     "MAX_PORT_SIZE_MM",
+    "MIN_DIFFERENTIAL_DISTANCE_MM",
     "MIN_PORT_SIZE_MM",
     "PORT_KINDS",
+    "PORT_TOPOLOGIES",
     "Patch",
     "Port",
     "port_transit_time_s",
+    "ports_from_differential_pairs",
     "ports_from_points",
     "ports_from_regions",
 ]

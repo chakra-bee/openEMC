@@ -760,6 +760,18 @@ class ViewerApp(QtWidgets.QMainWindow):
             x_label="time", x_units="ns", y_label="voltage", y_units="V"
         )
 
+        multi_waveforms = getattr(result, "spice_waveforms", None)
+        if callable(multi_waveforms):
+            curves = list(multi_waveforms())
+            if len(curves) > 1:
+                for label, time_s, voltage_v in curves:
+                    self.waveforms.plot(voltage_v, x=time_s * 1e9, label=label)
+                if curves[0][1].size:
+                    first_time, first_voltage = curves[0][1], curves[0][2]
+                    peak_index = int(abs(first_voltage).argmax())
+                    self.waveforms.cursor_at(float(first_time[peak_index]) * 1e9)
+                return
+
         bounce = None
         waveform_method = getattr(result, "spice_waveform", None)
         if callable(waveform_method):

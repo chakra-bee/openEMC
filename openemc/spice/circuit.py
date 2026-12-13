@@ -124,6 +124,17 @@ class EsdDeckOptions:
         return options
 
 
+def _subcircuit_pins(text: str) -> list[str]:
+    """Return the pin list of the first ``.SUBCKT`` in *text*."""
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.upper().startswith(".SUBCKT"):
+            parts = stripped.split()
+            return parts[2:]
+    return []
+
+
 def _subcircuit_name(text: str) -> str:
     """Return the first ``.SUBCKT`` name in *text*."""
 
@@ -151,6 +162,7 @@ def build_esd_deck(
     source_params: Mapping[str, Any] | None = None,
     tstop_s: float | None = None,
     tstep_s: float | None = None,
+    probe_nodes: Mapping[str, str] | None = None,
 ) -> str:
     """Return a complete source + board + probe + ``.tran`` deck.
 
@@ -158,6 +170,11 @@ def build_esd_deck(
     :func:`openemc.spice.subckt.build_board_subcircuit`).  The probe is left
     open apart from a 1e12 ohm DC path; its voltage is written to
     ``<raw_filename>`` as ``v(prb)``.
+
+    *probe_nodes* selects the multi-observation path: a mapping of probe names
+    to top-level measurement nodes, connected positionally to the subcircuit's
+    probe pin pairs.  ``None`` (default) keeps the historical single-probe
+    deck byte-for-byte unchanged.
 
     *components* is an optional validated overlay (see
     :mod:`openemc.spice.components`).  Shunt elements attach at the board-side
@@ -230,6 +247,7 @@ def build_esd_deck(
         inj_node=options.inj_node,
         ref_node=options.ref_node,
         probe_node=options.probe_node,
+        probe_nodes=probe_nodes,
     )
 
     body: list[str] = [f"* --- board subcircuit ({board_name}) ---"]
@@ -239,19 +257,54 @@ def build_esd_deck(
     if overlay.lines:
         body.append("* --- user component overlay ---")
         body.extend(overlay.lines)
-    body.append(
-        f"Xboard {overlay.inj_board_node} {options.ref_node} "
-        f"{overlay.probe_board_node} {options.ref_node} {board_name}"
-    )
-    body.append(
-        f"Rprobe {options.probe_node} {options.ref_node} "
-        f"{fmt(options.probe_resistance_ohm)}"
-    )
+    if probe_nodes is None:
+        body.append(
+            f"Xboard {overlay.inj_board_node} {options.ref_node} "
+            f"{overlay.probe_board_node} {options.ref_node} {board_name}"
+        )
+        body.append(
+            f"Rprobe {options.probe_node} {options.ref_node} "
+            f"{fmt(options.probe_resistance_ohm)}"
+        )
+        probe_measurement_nodes = [options.probe_node]
+    else:
+        if not probe_nodes:
+            raise ValueError("probe_nodes must not be empty")
+        pins = _subcircuit_pins(board_subcircuit_text)
+        expected = 2 + 2 * len(probe_nodes)
+        if len(pins) != expected:
+            raise ValueError(
+                f"board subcircuit exposes {len(pins)} pins, but {len(probe_nodes)} "
+                f"probe node(s) need {expected}"
+            )
+        board_nodes = dict(overlay.probe_board_nodes)
+        connections: list[str] = []
+        for name in probe_nodes:
+            if name not in board_nodes:
+                raise ValueError(f"overlay did not map probe {name!r} to a board node")
+            connections.append(f"{board_nodes[name]} {options.ref_node}")
+        body.append(
+            f"Xboard {overlay.inj_board_node} {options.ref_node} "
+            + " ".join(connections)
+            + f" {board_name}"
+        )
+        probe_measurement_nodes = list(probe_nodes.values())
+        for index, node in enumerate(probe_measurement_nodes, start=1):
+            body.append(
+                f"Rprobe{index} {node} {options.ref_node} "
+                f"{fmt(options.probe_resistance_ohm)}"
+            )
 
-    vectors = [f"v({options.probe_node})", f"v({options.inj_node})"]
+    vectors = [f"v({node})" for node in probe_measurement_nodes]
+    vectors.append(f"v({options.inj_node})")
     # Save the board-side overlay nodes too when a series element inserted one
     # (identity with no overlay, so the default deck is byte-identical).
-    for node in (overlay.inj_board_node, overlay.probe_board_node):
+    board_side_nodes = [overlay.inj_board_node]
+    if probe_nodes is None:
+        board_side_nodes.append(overlay.probe_board_node)
+    else:
+        board_side_nodes.extend(node for _name, node in overlay.probe_board_nodes)
+    for node in board_side_nodes:
         candidate = f"v({node})"
         if candidate not in vectors:
             vectors.append(candidate)

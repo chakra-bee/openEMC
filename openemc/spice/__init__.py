@@ -116,7 +116,9 @@ from .subckt import (
     RationalModel,
     as_network,
     build_board_subcircuit,
+    fit_multiprobe_models,
     fit_z_models,
+    state_space_multiprobe_subcircuit,
     state_space_subcircuit,
 )
 
@@ -191,6 +193,7 @@ __all__ = [
     "double_exponential_current_source",
     "double_exponential_current_waveform",
     "eft_burst_source",
+    "fit_multiprobe_models",
     "fit_z_models",
     "gun_current_waveform",
     "parse_ascii_raw",
@@ -199,6 +202,7 @@ __all__ = [
     "parse_components",
     "probe_waveform",
     "raw_pulse_window",
+    "state_space_multiprobe_subcircuit",
     "state_space_subcircuit",
     "surge_source",
     "write_ascii_raw",

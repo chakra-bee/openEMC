@@ -1220,6 +1220,375 @@ def state_space_subcircuit(
     return "\n".join(lines) + "\n"
 
 
+def _select_forward_band(
+    freq: np.ndarray,
+    *,
+    fmax_hz: float | None,
+    fmin_hz: float | None,
+) -> np.ndarray:
+    """Return a boolean mask selecting the requested forward-data band."""
+
+    keep = np.ones(freq.size, dtype=bool)
+    if fmax_hz is not None:
+        if fmax_hz <= 0.0:
+            raise BoardModelError("fmax_hz must be positive")
+        keep &= freq <= float(fmax_hz)
+    if fmin_hz is not None:
+        if fmin_hz < 0.0:
+            raise BoardModelError("fmin_hz must be non-negative")
+        keep &= freq >= float(fmin_hz)
+    return keep
+
+
+def _forward_measurement_data(
+    data: Any,
+    *,
+    fmax_hz: float | None,
+    fmin_hz: float | None,
+) -> tuple[np.ndarray, Any, np.ndarray, list[tuple[Any, np.ndarray]]]:
+    """Return ``(freq, source_port, Z11, [(probe, Zk1), ...])``.
+
+    The multi-observation FDTD run excites one port and records every port in
+    the same run.  Driven by the source current ``I1`` (recorded by the 0 V
+    sense port) the open-circuit response at probe ``k`` is ``Vk / I1``; port
+    1's loading is ``V1 / I1``.  This is the forward-only response map: no
+    reverse excitation and no ``Z22`` are available, exactly like the M1
+    ideal voltage-sense probe model.
+    """
+
+    ports = list(getattr(data, "ports", ()))
+    if not ports:
+        raise BoardModelError("multi-observation synthesis needs an EmResult-like port list")
+    sources = [port for port in ports if str(getattr(port, "kind", "")) == "excite"]
+    if len(sources) != 1:
+        raise BoardModelError(
+            "multi-observation synthesis needs exactly one excited (source) port; "
+            f"got {[port.number for port in sources]}"
+        )
+    source = sources[0]
+    freq = np.asarray(source.freq_hz, dtype=float).reshape(-1)
+    if freq.size < 4:
+        raise BoardModelError("at least four frequency points are required for a fit")
+    for port in ports:
+        other = np.asarray(port.freq_hz, dtype=float).reshape(-1)
+        if other.size != freq.size or not np.allclose(other, freq):
+            raise BoardModelError(
+                "all ports in one multi-observation result must share the same frequency grid"
+            )
+
+    order = np.argsort(freq)
+    freq = freq[order]
+    keep = _select_forward_band(freq, fmax_hz=fmax_hz, fmin_hz=fmin_hz)
+    current = np.asarray(source.current_f, dtype=complex).reshape(-1)[order]
+    voltage = np.asarray(source.voltage_f, dtype=complex).reshape(-1)[order]
+    if not (np.all(np.isfinite(current)) and np.all(np.isfinite(voltage))):
+        raise BoardModelError("source port spectra contain non-finite values")
+    probes = sorted(
+        (port for port in ports if port is not source),
+        key=lambda port: int(port.number),
+    )
+    probe_values = []
+    for probe in probes:
+        values = np.asarray(probe.voltage_f, dtype=complex).reshape(-1)[order]
+        if not np.all(np.isfinite(values)):
+            raise BoardModelError(f"probe port {probe.number} spectra contain non-finite values")
+        probe_values.append((probe, values))
+
+    keep &= np.abs(current) > max(1e-30, 1e-12 * float(np.max(np.abs(current))))
+    if int(np.count_nonzero(keep)) < 4:
+        raise BoardModelError(
+            "fewer than four usable source-current samples remain after band selection"
+        )
+    freq = freq[keep]
+    current = current[keep]
+    z11 = voltage[keep] / current
+    transfers = [(probe, values[keep] / current) for probe, values in probe_values]
+    return freq, source, z11, transfers
+
+
+def fit_multiprobe_models(
+    em_result: Any,
+    *,
+    fmax_hz: float | None = None,
+    fmin_hz: float | None = None,
+    low_freq_points_hz: Sequence[float] = DEFAULT_LOW_FREQ_POINTS_HZ,
+    z11_dc_ohm: float | None = None,
+    transfer_dc_ohm: float = 0.0,
+    target_error: float = DEFAULT_FIT_TARGET_ERROR,
+    max_order: int = DEFAULT_FIT_MAX_ORDER,
+    weighted: bool = False,
+    weight_z11: bool = True,
+    weight_exponent: float = DEFAULT_WEIGHT_EXPONENT,
+    weight_floor: float = DEFAULT_WEIGHT_FLOOR,
+    dc_floor_ratio: float = DEFAULT_DC_FLOOR_RATIO,
+) -> tuple[RationalModel, list[tuple[int, RationalModel]], dict[str, Any]]:
+    """Fit ``Z11`` plus one ``Zk1`` transfer per observation port.
+
+    This is the SPICE side of the M3.6 multi-observation path.  The input is a
+    single forward ``EmResult`` (one excitation, many probes); the fit is
+    additive to :func:`fit_z_models`, which remains the 2-port/full-S path.
+
+    Returns ``(z11_model, [(probe_port_number, transfer_model), ...], metadata)``.
+    The response names follow the measured terms: probe 2 of a port-1
+    excitation is ``Z21``, probe 3 is ``Z31``, and so on.
+    """
+
+    if not 0.0 < float(dc_floor_ratio) <= 1.0:
+        raise BoardModelError("dc_floor_ratio must be in (0, 1]")
+    freq, source, z11_values, transfers = _forward_measurement_data(
+        em_result, fmax_hz=fmax_hz, fmin_hz=fmin_hz
+    )
+    if not transfers:
+        raise BoardModelError("multi-observation synthesis needs at least one probe port")
+
+    warnings: list[str] = []
+    z11_dc = _dc_estimate(z11_values, freq) if z11_dc_ohm is None else float(z11_dc_ohm)
+    if z11_dc < 0.0:
+        warnings.append(f"negative Z11 DC estimate {z11_dc:.3e} ohm clamped to 0")
+        z11_dc = 0.0
+    if transfer_dc_ohm != 0.0:
+        warnings.append(
+            f"transfer DC set to {transfer_dc_ohm:.3e} ohm by the caller; the default is 0"
+        )
+
+    model11 = _fit_one_port(
+        z11_values,
+        freq,
+        name=f"Z{source.number}{source.number}",
+        dc_value=z11_dc,
+        low_freq_points_hz=low_freq_points_hz,
+        target_error=target_error,
+        max_order=max_order,
+        weighted=bool(weighted and weight_z11),
+        weight_exponent=weight_exponent,
+        weight_floor=weight_floor,
+    )
+    probe_models: list[tuple[int, RationalModel]] = []
+    for probe, values in transfers:
+        name = f"Z{probe.number}{source.number}"
+        model = _fit_one_port(
+            values,
+            freq,
+            name=name,
+            dc_value=float(transfer_dc_ohm),
+            low_freq_points_hz=low_freq_points_hz,
+            target_error=target_error,
+            max_order=max_order,
+            weighted=bool(weighted),
+            weight_exponent=weight_exponent,
+            weight_floor=weight_floor,
+        )
+        probe_models.append((int(probe.number), model))
+
+    passivity11 = _passivity_report(
+        model11, fmin_hz=float(freq[0]), fmax_hz=float(freq[-1])
+    )
+    if not passivity11["passive"]:
+        correction = max(0.0, -float(passivity11["min_re_ohm"]))
+        if correction > 0.0:
+            model11 = replace(model11, constant=model11.constant + correction)
+            passivity11 = _passivity_report(
+                model11, fmin_hz=float(freq[0]), fmax_hz=float(freq[-1])
+            )
+            passivity11["rescaled_by_ohm"] = correction
+            warnings.append(
+                f"Z11 was non-passive; rescaled by +{correction:.3e} ohm"
+            )
+
+    for model in (model11, *(model for _number, model in probe_models)):
+        if model.relative_error_median > 0.05:
+            warnings.append(
+                f"{model.name} median fit error {model.relative_error_median:.1%} exceeds 5%"
+            )
+        if model.relative_error_p90 > 0.20:
+            warnings.append(
+                f"{model.name} 90th-percentile fit error {model.relative_error_p90:.1%} "
+                "exceeds 20%"
+            )
+
+    low_frequency = {
+        model11.name: _low_frequency_report(
+            model11,
+            fmin_hz=float(freq[0]),
+            fmax_hz=float(freq[-1]),
+            dc_floor_ratio=dc_floor_ratio,
+        )
+    }
+    for _number, model in probe_models:
+        low_frequency[model.name] = _low_frequency_report(
+            model,
+            fmin_hz=float(freq[0]),
+            fmax_hz=float(freq[-1]),
+            dc_floor_ratio=dc_floor_ratio,
+        )
+
+    transfer_metadata = {model.name: model.as_metadata() for _number, model in probe_models}
+    dc_model = {
+        model.name: [
+            float(np.real(model.evaluate(np.array([0.0]))[0])),
+            float(np.imag(model.evaluate(np.array([0.0]))[0])),
+        ]
+        for _number, model in probe_models
+    }
+    for number, model in probe_models:
+        magnitude = abs(complex(dc_model[model.name][0], dc_model[model.name][1]))
+        transfer_scale = max(
+            1e-6, float(np.max(np.abs(model.evaluate(freq)))), 1e-12
+        )
+        if magnitude > max(float(dc_floor_ratio) * transfer_scale, 1e-9):
+            warnings.append(
+                f"{model.name} extrapolates to {magnitude:.3e} ohm at DC; "
+                "the physical target is 0"
+            )
+
+    metadata: dict[str, Any] = {
+        "strategy": "vectorfit",
+        "formulation": "forward-only multi-observation Z11/Zk1 state space",
+        "multi_probe": True,
+        "subcircuit_name": BOARD_SUBCKT_NAME,
+        "source_port": int(source.number),
+        "probe_ports": [int(number) for number, _model in probe_models],
+        "reference_ohm": float(getattr(source, "reference_ohm", DEFAULT_REFERENCE_OHM)),
+        "f_min_hz": float(freq[0]),
+        "f_max_hz": float(freq[-1]),
+        "n_points": int(freq.size),
+        "fit_band_hz": [float(freq[0]), float(freq[-1])],
+        "low_frequency_points_hz": [
+            float(value) for value in low_freq_points_hz if 0.0 < float(value) < freq[0]
+        ],
+        "dc": {
+            f"z{source.number}{source.number}_ohm": float(z11_dc),
+            "transfers_ohm": {
+                f"Z{number}{source.number}": float(transfer_dc_ohm)
+                for number, _model in probe_models
+            },
+        },
+        "dc_model": dc_model,
+        "weighting": {
+            "enabled": bool(weighted),
+            "z11": bool(weighted and weight_z11),
+            "exponent": float(weight_exponent),
+            "floor": float(weight_floor),
+        },
+        "low_frequency": low_frequency,
+        "passivity": {
+            "z11": passivity11,
+            "transfers": {
+                f"Z{number}{source.number}": {
+                    "checked": False,
+                    "note": "transfer impedance: Re(Z) may change sign",
+                }
+                for number, _model in probe_models
+            },
+        },
+        "z11": model11.as_metadata(),
+        "transfers": transfer_metadata,
+        "warnings": warnings,
+    }
+    if probe_models:
+        metadata["z21"] = probe_models[0][1].as_metadata()
+    return model11, probe_models, metadata
+
+
+def state_space_multiprobe_subcircuit(
+    z11: RationalModel,
+    responses: Sequence[tuple[str, RationalModel, tuple[str, str]]],
+    *,
+    name: str = BOARD_SUBCKT_NAME,
+    capacitance_f: float = DEFAULT_STATE_CAPACITANCE_F,
+    comment: str | None = None,
+) -> str:
+    """Render the forward-only multi-observation state-space subcircuit.
+
+    Pins are ``inj ref`` followed by one positive/negative pair per response:
+    ``inj ref prb2 pref2 prb3 pref3 ...``.  Each response is the transfer
+    impedance from the sensed injection current to its probe pair.  The
+    injection loading is the single fitted ``Z11`` block.
+    """
+
+    if capacitance_f <= 0.0:
+        raise BoardModelError("capacitance_f must be positive")
+    if not responses:
+        raise BoardModelError("at least one probe response is required")
+    if not name:
+        raise BoardModelError("subcircuit name must not be empty")
+    pins = ["inj", "ref"]
+    seen_pins = set(pins)
+    response_names: set[str] = set()
+    for response_name, model, (positive, negative) in responses:
+        if not response_name or response_name in response_names:
+            raise BoardModelError(f"duplicate/empty response name {response_name!r}")
+        response_names.add(response_name)
+        if positive == negative or positive in seen_pins or negative in seen_pins:
+            raise BoardModelError(
+                f"response {response_name!r} needs unique probe pin names, "
+                f"got {(positive, negative)}"
+            )
+        seen_pins.update((positive, negative))
+        pins.extend((positive, negative))
+        if not model.name:
+            raise BoardModelError("response model has an empty name")
+
+    lines: list[str] = []
+    if comment:
+        lines.extend(f"* {line}" for line in comment.splitlines())
+    lines.append("* strategy: vector-fitted forward-only multi-observation Z state space")
+    pole_summary = ", ".join(
+        f"{response_name}:{model.pole_count}"
+        for response_name, model, _pins in responses
+    )
+    lines.append(f"* Z11 poles: {z11.pole_count}, responses: {pole_summary}")
+    lines.append(f".SUBCKT {name} {' '.join(pins)}")
+    lines.append("* 0 V sense source: I1 = i(V1) flows into the board")
+    lines.append("V1 inj s1 0")
+
+    lines11, terms11 = _state_lines(z11, prefix="a", capacitance_f=capacitance_f)
+    lines.append("* --- Z11 state networks ---")
+    lines.extend(lines11)
+
+    response_terms: list[tuple[RationalModel, list[tuple[float, str]]]] = []
+    for index, (response_name, model, _pins) in enumerate(responses):
+        state_lines, terms = _state_lines(
+            model, prefix=f"b{index + 1}", capacitance_f=capacitance_f
+        )
+        lines.append(f"* --- {response_name} state networks ---")
+        lines.extend(state_lines)
+        response_terms.append((model, terms))
+
+    proportional_lines: list[str] = []
+    for model in (z11, *(item[1] for item in responses)):
+        if model.proportional != 0.0:
+            node = f"{model.name.lower()}de"
+            proportional_lines.append(f"L{node} {node} 0 1")
+            proportional_lines.append(f"F{node} 0 {node} V1 {_format_number(capacitance_f)}")
+    if proportional_lines:
+        lines.append("* --- proportional terms ---")
+        lines.extend(proportional_lines)
+
+    def expression(model: RationalModel, terms: list[tuple[float, str]]) -> str:
+        parts: list[str] = []
+        if model.constant != 0.0:
+            parts.append(f"({_format_number(model.constant)}*I(V1))")
+        for coefficient, node in terms:
+            if coefficient != 0.0:
+                parts.append(f"({_format_number(coefficient)}*V({node}))")
+        if model.proportional != 0.0:
+            node = f"{model.name.lower()}de"
+            parts.append(f"({_format_number(model.proportional / capacitance_f)}*V({node}))")
+        return " + ".join(parts) if parts else "0"
+
+    lines.append(_b_source_line("Z11", "s1", "ref", expression(z11, terms11)))
+    for index, ((response_name, model, (positive, negative)), (_m, terms)) in enumerate(
+        zip(responses, response_terms, strict=True)
+    ):
+        lines.append(
+            _b_source_line(response_name, positive, negative, expression(model, terms))
+        )
+        lines.append(f"Rpref{index + 1} {negative} ref 1e-9")
+    lines.append(f".ENDS {name}")
+    return "\n".join(lines) + "\n"
+
+
 def build_board_subcircuit(
     network_or_data: Any,
     *,
@@ -1238,6 +1607,7 @@ def build_board_subcircuit(
     weight_exponent: float = DEFAULT_WEIGHT_EXPONENT,
     weight_floor: float = DEFAULT_WEIGHT_FLOOR,
     dc_floor_ratio: float = DEFAULT_DC_FLOOR_RATIO,
+    multi_probe: bool | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Convert frequency-domain board data into an ngspice subcircuit.
 
@@ -1245,7 +1615,9 @@ def build_board_subcircuit(
     ----------
     network_or_data:
         A 2-port :class:`skrf.Network`, Touchstone path, mapping, or
-        ``EmResult``-like object (see :func:`as_network`).
+        ``EmResult``-like object (see :func:`as_network`).  When
+        *multi_probe* is selected this must be a single forward
+        ``EmResult``-like object with one excited port and one or more probes.
     strategy:
         ``"vectorfit"`` (default) or ``"auto"``.  ``"efref"`` raises
         :class:`EfrefUnsupportedError` because ngspice 45.2 cannot run
@@ -1269,6 +1641,13 @@ def build_board_subcircuit(
         Reliability-weighted fitting controls; see :func:`fit_z_models`.
     dc_floor_ratio:
         Relative floor for the ``Z21(0) == 0`` extrapolation warning.
+    multi_probe:
+        ``None`` (default) auto-selects the forward-only multi-observation
+        path when *network_or_data* is an ``EmResult``-like object with one
+        excitation and more than one probe.  ``False`` forces the historical
+        2-port/full-S path; ``True`` forces the multi-observation path.  The
+        two paths emit different pin lists but otherwise share the fitting and
+        state-space realisation machinery.
 
     Returns
     -------
@@ -1276,7 +1655,8 @@ def build_board_subcircuit(
         Metadata contains fit errors, pole counts, DC assumptions, weighting,
         passivity checks, warnings and (when applicable) the written file
         paths.  The fitted :class:`RationalModel` objects are also returned
-        under ``"z11_model"`` / ``"z21_model"`` for downstream validation code.
+        under ``"z11_model"`` / ``"z21_model"`` (and ``"probe_models"`` for the
+        multi-observation path) for downstream validation code.
     """
 
     mode = strategy.strip().lower()
@@ -1291,6 +1671,80 @@ def build_board_subcircuit(
             f"unknown strategy {strategy!r}; use 'vectorfit' or 'auto' "
             "('efref' is documented as unusable in ngspice 45.2)"
         )
+
+    if multi_probe is None:
+        ports_attr = getattr(network_or_data, "ports", None)
+        if ports_attr is not None:
+            excited = [
+                port for port in ports_attr if str(getattr(port, "kind", "")) == "excite"
+            ]
+            passive = [
+                port for port in ports_attr if str(getattr(port, "kind", "")) != "excite"
+            ]
+            multi_probe = len(excited) == 1 and len(passive) > 1
+        else:
+            multi_probe = False
+
+    if multi_probe:
+        z11_model, probe_models, metadata = fit_multiprobe_models(
+            network_or_data,
+            fmax_hz=fmax,
+            fmin_hz=fmin,
+            low_freq_points_hz=low_freq_points_hz,
+            z11_dc_ohm=z11_dc_ohm,
+            transfer_dc_ohm=z21_dc_ohm,
+            target_error=target_error,
+            max_order=max_order,
+            weighted=weighted,
+            weight_z11=weight_z11,
+            weight_exponent=weight_exponent,
+            weight_floor=weight_floor,
+            dc_floor_ratio=dc_floor_ratio,
+        )
+        source_number = int(metadata["source_port"])
+        responses: list[tuple[str, RationalModel, tuple[str, str]]] = []
+        pins = ["inj", "ref"]
+        for number, model in probe_models:
+            positive = f"prb{number}"
+            negative = f"pref{number}"
+            responses.append((f"Z{number}{source_number}", model, (positive, negative)))
+            pins.extend((positive, negative))
+        error_summary = ", ".join(
+            f"{model.name} median error {model.relative_error_median:.2%}"
+            for _number, model in probe_models
+        )
+        header = (
+            f"openEMC multi-observation board subcircuit {name}\n"
+            f"fit band {metadata['f_min_hz']:.3e} .. {metadata['f_max_hz']:.3e} Hz, "
+            f"{metadata['n_points']} points, {len(responses)} probe response(s)\n"
+            f"Z{source_number}{source_number} median error "
+            f"{z11_model.relative_error_median:.2%}; {error_summary}"
+        )
+        text = state_space_multiprobe_subcircuit(
+            z11_model, responses, name=name, comment=header
+        )
+        metadata = dict(metadata)
+        metadata["subcircuit_name"] = name
+        metadata["pins"] = pins
+        metadata["z11_model"] = z11_model
+        metadata["probe_models"] = probe_models
+        if probe_models:
+            metadata["z21_model"] = probe_models[0][1]
+        if out_dir is not None:
+            target = Path(out_dir).expanduser()
+            target.mkdir(parents=True, exist_ok=True)
+            sp_path = target / f"{name}.sp"
+            sp_path.write_text(text, encoding="utf-8")
+            json_metadata = {
+                key: value
+                for key, value in metadata.items()
+                if key not in ("z11_model", "z21_model", "probe_models")
+            }
+            json_path = target / f"{name}.json"
+            json_path.write_text(json.dumps(json_metadata, indent=2), encoding="utf-8")
+            metadata["subcircuit_path"] = str(sp_path)
+            metadata["metadata_path"] = str(json_path)
+        return text, metadata
 
     network = as_network(network_or_data)
     z11_model, z21_model, metadata = fit_z_models(
@@ -1354,6 +1808,8 @@ __all__ = [
     "RationalModel",
     "as_network",
     "build_board_subcircuit",
+    "fit_multiprobe_models",
     "fit_z_models",
+    "state_space_multiprobe_subcircuit",
     "state_space_subcircuit",
 ]

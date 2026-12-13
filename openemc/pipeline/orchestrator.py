@@ -109,6 +109,9 @@ EM_RUN2_PROGRESS = (0.45, 0.80)
 #: ``signaling`` single-run slice (no SPICE stage, so it may run to 97 %).
 EM_SINGLE_PROGRESS = (0.08, 0.97)
 
+#: ``multi_probe`` single-run slice, leaving 80 %-97 % for the SPICE stage.
+EM_MULTI_PROGRESS = (0.08, 0.80)
+
 #: Directory below the config scratch root used for the on-disk EM cache.
 CACHE_DIR_NAME = "openemc_cache"
 
@@ -178,11 +181,29 @@ class RunResult:
     spice_deck_text: str = ""
     spice_subcircuit_text: str = ""
     spice_touchstone_text: str = ""
+    spice_touchstone_name: str = "board.s2p"
     spice_metadata: dict[str, Any] = field(default_factory=dict)
 
     # -- reporting -------------------------------------------------------
     def summary_text(self) -> str:
         """Return a one-line metric summary (workflow aware)."""
+
+        probe_bounce = self.metrics.get("probe_bounce")
+        if isinstance(probe_bounce, Mapping) and probe_bounce:
+            parts: list[str] = []
+            for key in sorted(probe_bounce, key=lambda item: str(item)):
+                entry = probe_bounce[key]
+                if not isinstance(entry, Mapping):
+                    continue
+                value = entry.get("bounce_peak_v")
+                if not isinstance(value, (int, float)):
+                    continue
+                label = str(entry.get("name") or f"P{key}")
+                parts.append(f"{label}={float(value):.3e} V")
+            if parts:
+                return "probe bounce: " + ", ".join(parts) + "; " + metrics_summary(
+                    self.metrics
+                )
 
         bounce = self.metrics.get("bounce_peak_v")
         if isinstance(bounce, (int, float)):
@@ -210,6 +231,43 @@ class RunResult:
         time = np.asarray(self.spice_result.time_s, dtype=float)
         voltage = np.asarray(self.spice_result.voltage(node), dtype=float)
         return time, voltage
+
+    def spice_waveforms(self) -> list[tuple[str, np.ndarray, np.ndarray]]:
+        """Return every SPICE probe waveform as ``(label, time_s, voltage_v)``.
+
+        Multi-observation runs expose one entry per probe; the historical
+        single-probe runs return the same one waveform as
+        :meth:`spice_waveform` with a descriptive label.
+        """
+
+        if self.spice_result is None:
+            return []
+        time = np.asarray(self.spice_result.time_s, dtype=float)
+        entries: list[tuple[str, np.ndarray, np.ndarray]] = []
+        multi = self.spice_metadata.get("multi_probe")
+        probe_entries = multi.get("probe_nodes") if isinstance(multi, Mapping) else None
+        if isinstance(probe_entries, list) and probe_entries:
+            by_port = {port.number: port for port in self.em_result.ports}
+            for item in probe_entries:
+                if not isinstance(item, Mapping) or "node" not in item:
+                    continue
+                number = int(item.get("port", 0))
+                probe = by_port.get(number)
+                name = str(item.get("name") or getattr(probe, "name", f"P{number}"))
+                net = item.get("net")
+                label = f"{name} ({net or 'no net'})"
+                voltage = np.asarray(self.spice_result.voltage(str(item["node"])), dtype=float)
+                entries.append((label, time, voltage))
+            if entries:
+                return entries
+        waveform = self.spice_waveform()
+        if waveform is None:
+            return []
+        probes = [port for port in self.em_result.ports if not port.is_source]
+        probe = probes[0] if probes else None
+        name = getattr(probe, "name", None) or "PROBE"
+        net = getattr(probe, "net", None) or "no net"
+        return [(f"ESD bounce @ {name} ({net})", waveform[0], waveform[1])]
 
     def summary(self) -> dict[str, Any]:
         """Return a JSON-friendly run summary (without the sample arrays)."""
@@ -272,10 +330,13 @@ class RunResult:
                 deck_text=self.spice_deck_text,
                 subcircuit_text=self.spice_subcircuit_text,
                 touchstone_text=self.spice_touchstone_text,
+                touchstone_name=self.spice_touchstone_name,
             )
             artifacts["spice"] = spice_dir.name
             if self.spice_touchstone_text:
-                artifacts["touchstone"] = f"{spice_dir.name}/board.s2p"
+                artifacts["touchstone"] = (
+                    f"{spice_dir.name}/{self.spice_touchstone_name}"
+                )
         document = {
             "wall_time_s": self.wall_time_s,
             "stage_times_s": dict(self.stage_times_s),
@@ -346,6 +407,9 @@ class RunResult:
             spice_deck_text=spice_deck_text,
             spice_subcircuit_text=spice_subcircuit_text,
             spice_touchstone_text=spice_touchstone_text,
+            spice_touchstone_name=Path(
+                str(stored_artifacts.get("touchstone", "board.s2p"))
+            ).name,
             spice_metadata=dict(document.get("spice_metadata", {})),
         )
 
@@ -371,6 +435,7 @@ def _save_spice_result(
     deck_text: str = "",
     subcircuit_text: str = "",
     touchstone_text: str = "",
+    touchstone_name: str = "board.s2p",
 ) -> None:
     """Write a :class:`SpiceResult` and its text artifacts below *directory*."""
 
@@ -380,7 +445,7 @@ def _save_spice_result(
     if subcircuit_text:
         (directory / "OPENEMC_BOARD.sp").write_text(subcircuit_text, encoding="utf-8")
     if touchstone_text:
-        (directory / "board.s2p").write_text(touchstone_text, encoding="utf-8")
+        (directory / touchstone_name).write_text(touchstone_text, encoding="utf-8")
 
     variables = list(result.variables)
     arrays: dict[str, np.ndarray] = {"time_s": np.asarray(result.time_s)}
@@ -447,6 +512,10 @@ def _load_spice_result(
     deck_text = _read_optional(directory / "deck.cir")
     subcircuit_text = _read_optional(directory / "OPENEMC_BOARD.sp")
     touchstone_text = _read_optional(directory / "board.s2p")
+    if not touchstone_text:
+        candidates = sorted(directory.glob("board.s*p"))
+        if candidates:
+            touchstone_text = _read_optional(candidates[0])
     return result, deck_text, subcircuit_text, touchstone_text
 
 
@@ -604,6 +673,7 @@ class Orchestrator:
         stackup_start, stackup_end = STAGE_PROGRESS["stackup"]
         regions_start, regions_end = STAGE_PROGRESS["regions"]
         ports_start, ports_end = STAGE_PROGRESS["ports"]
+        multi = scenario.workflow == "multi_probe"
 
         # 1. import ------------------------------------------------------
         notify("import", import_start, f"Importing board {board_path}")
@@ -640,9 +710,20 @@ class Orchestrator:
         # 4. ports -------------------------------------------------------
         notify("ports", ports_start, "Creating lumped ports")
         stage_start = time.monotonic()
-        ports = self._build_ports(board, stackup, regions, scenario_hash, board_key)
+        ports = self._build_ports(
+            board,
+            stackup,
+            regions,
+            scenario_hash,
+            board_key,
+            scenario=scenario,
+        )
         stage_times["ports"] = time.monotonic() - stage_start
-        notify("ports", ports_end, ", ".join(f"{port.name} ({port.kind})" for port in ports))
+        notify(
+            "ports",
+            ports_end,
+            ", ".join(f"{port.name} ({port.topology}/{port.kind})" for port in ports),
+        )
 
         # 5. EM ----------------------------------------------------------
         options = self._run_options(scenario)
@@ -672,6 +753,15 @@ class Orchestrator:
                 notify=notify,
                 stage_times=stage_times,
             )
+        elif multi:
+            spice_data = self._run_multiprobe_spice_stage(
+                em_result,
+                em_keys,
+                scenario,
+                options,
+                notify=notify,
+                stage_times=stage_times,
+            )
 
         # 7. analysis ----------------------------------------------------
         analysis_start, analysis_end = STAGE_PROGRESS["analysis"]
@@ -679,7 +769,12 @@ class Orchestrator:
         stage_start = time.monotonic()
         try:
             metrics = self._analyse(scenario, em_result)
-            if spice_data is not None:
+            metrics["fdtd_runs"] = len(em_keys)
+            if spice_data is not None and multi:
+                probe_bounce = _multiprobe_bounce_metrics(em_result, spice_data)
+                metrics["probe_bounce"] = probe_bounce
+                metrics["probe_count"] = len(probe_bounce)
+            elif spice_data is not None:
                 raw_probe = _raw_probe_waveform(em_result)
                 spice_metrics = spice_stage.bounce_metrics(
                     spice_data.result,
@@ -729,6 +824,11 @@ class Orchestrator:
             spice_touchstone_text=(
                 spice_data.touchstone_text if spice_data is not None else ""
             ),
+            spice_touchstone_name=(
+                f"board{Path(spice_data.touchstone_path).suffix}"
+                if spice_data is not None and multi
+                else "board.s2p"
+            ),
             spice_metadata=dict(spice_data.metadata) if spice_data is not None else {},
         )
         notify("done", 1.0, f"Completed in {result.wall_time_s:.2f} s")
@@ -762,8 +862,14 @@ class Orchestrator:
         rescaled into that slice and forwarded through ``notify``.
         """
 
+        if esd:
+            first_slice = EM_RUN1_PROGRESS
+        elif scenario.workflow == "multi_probe":
+            first_slice = EM_MULTI_PROGRESS
+        else:
+            first_slice = EM_SINGLE_PROGRESS
         plan: list[tuple[list[Any], str, tuple[float, float]]] = [
-            (ports, "port 1 excitation", EM_RUN1_PROGRESS if esd else EM_SINGLE_PROGRESS)
+            (ports, "port 1 excitation", first_slice)
         ]
         if esd:
             if len(ports) != 2:
@@ -915,6 +1021,57 @@ class Orchestrator:
         )
         return data
 
+    def _run_multiprobe_spice_stage(
+        self,
+        forward: EmResult,
+        em_keys: list[str],
+        scenario: Scenario,
+        options: RunOptions,
+        *,
+        notify: Callable[[str, float | None, str], None],
+        stage_times: dict[str, float],
+    ) -> spice_stage.SpiceStageResult:
+        """Fit the forward-only response map and run the ESD gun once."""
+
+        spice_key = _digest(em_keys[0], scenario.spice, scenario.name, "multi_probe")
+        spice_start, spice_end = STAGE_PROGRESS["spice"]
+        cached = self._memo.get(("spice", spice_key))
+        if cached is not None:
+            stage_times["spice"] = 0.0
+            notify("spice", spice_end, "Reusing cached SPICE result")
+            return cached
+
+        directory = self.cache_root / spice_key / "spice"
+        notify("spice", spice_start, "Building the IEC 61000-4-2 gun model")
+        notify(
+            "spice",
+            0.82,
+            "Vector-fitting Z11 and the probe transfer map; writing the deck",
+        )
+        notify("spice", 0.86, "Running the ngspice transient")
+        stage_start = time.monotonic()
+        try:
+            data = spice_stage.run_multi_probe_stage(
+                forward,
+                scenario.spice,
+                runner=self._active_spice_runner(),
+                out_dir=directory,
+                fmax_hz=float(options.fmax_hz),
+                board_name=scenario.name or "board",
+                title=f"openEMC multi-probe ESD: {scenario.name or 'scenario'}",
+            )
+        except Exception as exc:
+            raise PipelineError("spice", f"SPICE stage failed: {exc}", cause=exc) from exc
+        stage_times["spice"] = time.monotonic() - stage_start
+        self._memo[("spice", spice_key)] = data
+        notify(
+            "spice",
+            spice_end,
+            f"ngspice finished in {stage_times['spice']:.2f} s "
+            f"({len(getattr(data.result, 'variables', ()))} vector(s))",
+        )
+        return data
+
     def _import_board(self, path: Path) -> tuple[Board, str]:
         try:
             stat = path.stat()
@@ -956,11 +1113,14 @@ class Orchestrator:
         cached = self._memo.get(key)
         if cached is not None:
             return list(cached)
-        if not scenario.regions:
+        raw_regions = list(scenario.regions)
+        if scenario.workflow == "multi_probe":
+            raw_regions.extend(scenario.probes)
+        if not raw_regions:
             raise PipelineError("regions", "scenario contains no regions")
         regions = [
             self._region_from_dict(board, stackup, raw, index)
-            for index, raw in enumerate(scenario.regions)
+            for index, raw in enumerate(raw_regions)
         ]
         self._memo[key] = regions
         return list(regions)
@@ -1062,6 +1222,8 @@ class Orchestrator:
         regions: list[Region],
         scenario_hash: str,
         board_key: str,
+        *,
+        scenario: Scenario | None = None,
     ) -> list[Any]:
         key = (
             "ports",
@@ -1072,6 +1234,28 @@ class Orchestrator:
             return list(cached)
         try:
             ports = em_module.ports_from_regions(board, stackup, regions)
+            if scenario is not None and scenario.workflow == "multi_probe":
+                if scenario.differential_pairs:
+                    ports.extend(
+                        em_module.ports_from_differential_pairs(
+                            board,
+                            stackup,
+                            scenario.differential_pairs,
+                            start_number=len(ports) + 1,
+                        )
+                    )
+                sources = [port for port in ports if port.excited]
+                if len(sources) != 1:
+                    raise ValueError(
+                        "multi_probe needs exactly one injection region "
+                        f"(got {len(sources)})"
+                    )
+                if sources[0] is not ports[0]:
+                    ordered = [sources[0], *(port for port in ports if port is not sources[0])]
+                    ports = [
+                        replace(port, number=index + 1)
+                        for index, port in enumerate(ordered)
+                    ]
         except Exception as exc:
             raise PipelineError("ports", str(exc), cause=exc) from exc
         self._memo[key] = ports
@@ -1196,12 +1380,32 @@ class Orchestrator:
             metrics.update(common)
             metrics["coupling_ratio"] = _coupling_or_none(em_result, probe, source)
             ratios: dict[str, float] = {}
+            probe_metrics: dict[str, Any] = {}
             for source_port in sources:
                 for probe_port in probes:
                     value = _coupling_or_none(em_result, probe_port, source_port)
                     if value is not None:
                         ratios[f"{probe_port.number}<-{source_port.number}"] = value
+            if len(probes) > 1:
+                for probe_port in probes:
+                    try:
+                        entry = compute_all(
+                            source_t=source.time_s,
+                            source_v=source.voltage_v,
+                            probe_t=probe_port.time_s,
+                            probe_v=probe_port.voltage_v,
+                        )
+                    except (ValueError, TypeError):
+                        entry = {}
+                    entry["coupling_ratio"] = _coupling_or_none(
+                        em_result, probe_port, source
+                    )
+                    entry["name"] = probe_port.name
+                    entry["net"] = probe_port.net
+                    probe_metrics[str(probe_port.number)] = entry
             metrics["coupling_ratios"] = ratios
+            if probe_metrics:
+                metrics["probe_metrics"] = probe_metrics
         return _jsonable(metrics)
 
     # -- disk cache ------------------------------------------------------
@@ -1237,6 +1441,33 @@ def _raw_probe_waveform(em_result: EmResult) -> tuple[Any, Any] | None:
     return None
 
 
+def _multiprobe_bounce_metrics(
+    em_result: EmResult,
+    spice_data: spice_stage.SpiceStageResult,
+) -> dict[str, dict[str, Any]]:
+    """Return per-probe bounce metrics mapped by probe port number."""
+
+    entries = ((spice_data.metadata.get("multi_probe") or {}).get("probe_nodes")) or []
+    by_port = {port.number: port for port in getattr(em_result, "ports", ())}
+    metrics: dict[str, dict[str, Any]] = {}
+    for item in entries:
+        number = int(item.get("port", 0))
+        probe = by_port.get(number)
+        if probe is None:
+            continue
+        value = spice_stage.bounce_metrics(
+            spice_data.result,
+            gun_voltage_v=spice_data.gun.v0_v,
+            node=str(item.get("node", f"prb{number}")),
+            raw_probe=(probe.time_s, probe.voltage_v),
+        )
+        value["name"] = str(item.get("name") or getattr(probe, "name", f"P{number}"))
+        value["net"] = item.get("net", getattr(probe, "net", None))
+        value["node"] = str(item.get("node", f"prb{number}"))
+        metrics[str(number)] = value
+    return metrics
+
+
 def _coupling_or_none(em_result: EmResult, probe: Any, source: Any) -> float | None:
     """Return a finite coupling ratio or ``None`` when it is undefined."""
 
@@ -1252,6 +1483,7 @@ def _coupling_or_none(em_result: EmResult, probe: Any, source: Any) -> float | N
 __all__ = [
     "CACHE_DIR_NAME",
     "DEFAULT_SNAP_TOLERANCE_MM",
+    "EM_MULTI_PROGRESS",
     "EM_RUN1_PROGRESS",
     "EM_RUN2_PROGRESS",
     "EM_SINGLE_PROGRESS",

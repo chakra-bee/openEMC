@@ -191,6 +191,69 @@ def test_default_deck_is_byte_identical_with_empty_overlay() -> None:
     assert "v(inj)" in default
 
 
+def test_named_probe_overlay_attaches_shunt_at_that_probe() -> None:
+    components = parse_components(
+        [
+            {
+                "refdes": "C7",
+                "kind": "cap",
+                "value": "100n",
+                "at": "probe",
+                "at_probe": "VDD",
+                "config": "shunt",
+            }
+        ]
+    )
+    overlay = build_overlay(
+        components,
+        inj_node="inj",
+        ref_node="0",
+        probe_node="prb_gnd",
+        probe_nodes={"VDD": "prb_vdd", "GND": "prb_gnd"},
+    )
+    assert "C7 prb_vdd 0 1e-07" in "\n".join(overlay.lines)
+    assert dict(overlay.probe_board_nodes) == {
+        "VDD": "prb_vdd",
+        "GND": "prb_gnd",
+    }
+
+
+def test_named_probe_overlay_rejects_unknown_or_series_placement() -> None:
+    unknown = parse_components(
+        [
+            {
+                "refdes": "C7",
+                "kind": "cap",
+                "value": "100n",
+                "at": "probe",
+                "at_probe": "MISSING",
+            }
+        ]
+    )
+    with pytest.raises(ValueError, match="not one of the probe names"):
+        build_overlay(
+            unknown,
+            inj_node="inj",
+            ref_node="0",
+            probe_node="prb",
+            probe_nodes={"VDD": "prb_vdd"},
+        )
+
+    with pytest.raises(ValueError, match="config 'shunt'"):
+        parse_components(
+            [
+                {
+                    "refdes": "R7",
+                    "kind": "res",
+                    "value": "1k",
+                    "at": "probe",
+                    "at_probe": "VDD",
+                    "config": "series",
+                }
+            ]
+        )
+
+
 def test_overlay_netlist_places_components_at_board_side_nodes() -> None:
     components = parse_components(
         [
