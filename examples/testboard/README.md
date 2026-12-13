@@ -403,6 +403,11 @@ not sitting on the numerical floor.
   (~4.7 ns); it dominates the metric-level `bounce_peak_v` for the moat because
   the real coupling is small.  Report the raw FDTD probe peak, the loaded
   transfer and the first-pulse minimum, not the global SPICE minimum.
+  *(M3)* The pipeline now does this automatically: `bounce_peak_v` is the
+  first-pulse (artifact-excluded) trough, the global late extremum is reported
+  as `spice_bounce_raw_global_v`, and `spice_metadata["fit_artifact"]` flags
+  the unsupported late excursion.  `fit_z_models(..., weighted=True)` is an
+  opt-in reliability-weighted fit that suppresses the spurious poles.
 - **Cross-check.**  Scaling the iso bounce by the raw FDTD probe ratio gives
   `0.0614/3.77 = 0.0163 V` at 1.5 mm and `0.0761/4.61 = 0.0165 V` at 1.0 mm.
   The 1.5 mm first-pulse minimum (-0.0167 V) matches that estimate well; the

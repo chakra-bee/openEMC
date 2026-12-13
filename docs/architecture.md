@@ -41,7 +41,7 @@ that tool's bindings directly.
 | `openemc.odb` | ODB++ parsing | `reader.load(path) -> Board` |
 | `openemc.board` | normalized board model, stackup, materials, regions | dataclasses + snapping |
 | `openemc.em` | CSXCAD geometry build, mesh, ports, FDTD run | `Runner.run(scenario) -> Results` |
-| `openemc.spice` | subcircuit synthesis, sources, netlist, ngspice run | `Runner.run(circuit) -> Waveforms` |
+| `openemc.spice` | subcircuit synthesis, sources, netlist, ngspice run, component overlay, fit-artifact guard | `Runner.run(circuit) -> Waveforms`; `build_esd_deck(components=...)`; `detect_fit_artifact` |
 | `openemc.analysis` | S-params, spectra, metrics, reports | pure functions |
 | `openemc.viewer` | 3D view, picking, plots | Qt app (`openemc-viewer`) |
 | `openemc.pipeline` | scenario model, orchestration, caching, project files | `openemc-run` |
