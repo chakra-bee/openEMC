@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "name": "isolation-control-isolated",
+  "notes": "CONTROL B (null control): identical ESD injection on the J1 SIG1 launch pad, observation probe on the floating, netless F.Cu copper island at (70, -55) mm. The island has no via and no net, so the board provides no galvanic path from the injection point. Measured result: -0.0614 V bounce peak (vs -0.1643 V for the plane probe), not a numerical zero: the 36 mm^2 island is capacitively coupled to the solid B.Cu plane beneath it (~1 pF). See examples/testboard/README.md for the full analysis. Board: examples/testboard/odb/testboard_iso.zip (regenerate with kicad-cli from testboard_iso.kicad_pcb).",
+  "board": "examples/testboard/odb/testboard_iso.zip",
+  "workflow": "esd_bounce",
+  "regions": [
+    {
+      "name": "ESD_IN",
+      "kind": "injection",
+      "x": 5.0,
+      "y": -10.0,
+      "layer": "F.Cu",
+      "radius": 0.5
+    },
+    {
+      "name": "ISLAND_PROBE",
+      "kind": "observation",
+      "x": 70.0,
+      "y": -55.0,
+      "layer": "F.Cu",
+      "radius": 0.5
+    }
+  ],
+  "em": {
+    "cell_size_mm": 1.5,
+    "padding_mm": 5.0,
+    "fmax_hz": 10000000000.0,
+    "region_mm": [0.0, -60.0, 75.0, -5.0],
+    "end_time_s": 5e-09,
+    "num_threads": 4,
+    "timeout_s": 900.0,
+    "verbose": 2
+  },
+  "spice": {
+    "voltage_kv": 4.0
+  }
+}

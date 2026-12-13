@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "name": "isolation-control-plane",
+  "notes": "CONTROL A (coupled reference): ESD injection on the J1 SIG1 launch pad, observation probe on the mid-board B.Cu GND plane at (50, -40) mm. Expected to reproduce the M2 ground bounce. Board: examples/testboard/odb/testboard_iso.zip (regenerate with kicad-cli from testboard_iso.kicad_pcb).",
+  "board": "examples/testboard/odb/testboard_iso.zip",
+  "workflow": "esd_bounce",
+  "regions": [
+    {
+      "name": "ESD_IN",
+      "kind": "injection",
+      "x": 5.0,
+      "y": -10.0,
+      "layer": "F.Cu",
+      "radius": 0.5
+    },
+    {
+      "name": "PLANE_PROBE",
+      "kind": "observation",
+      "x": 50.0,
+      "y": -40.0,
+      "layer": "B.Cu",
+      "radius": 0.5
+    }
+  ],
+  "em": {
+    "cell_size_mm": 1.5,
+    "padding_mm": 5.0,
+    "fmax_hz": 10000000000.0,
+    "region_mm": [0.0, -50.0, 55.0, -5.0],
+    "end_time_s": 5e-09,
+    "num_threads": 4,
+    "timeout_s": 900.0,
+    "verbose": 2
+  },
+  "spice": {
+    "voltage_kv": 4.0
+  }
+}

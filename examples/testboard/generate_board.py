@@ -6,11 +6,18 @@ library, the KiCad 9 project and board files in this directory:
 
     testboard.kicad_pro
     testboard.kicad_pcb
+    testboard_iso.kicad_pro        (isolation-control variant)
+    testboard_iso.kicad_pcb
 
-The board is intentionally simple so that it can be simulated end-to-end:
-four straight top-layer traces run over a solid bottom-layer ground plane,
-with a handful of stitching vias, an 8-pad SOIC-like load at the far end and
-a small 2-pad termination resistor at the near end.
+The default board is intentionally simple so that it can be simulated
+end-to-end: four straight top-layer traces run over a solid bottom-layer
+ground plane, with a handful of stitching vias, an 8-pad SOIC-like load at the
+far end and a small 2-pad termination resistor at the near end.
+
+The ``_iso`` variant is identical except for an unconnected 6 x 6 mm F.Cu
+copper island at (70, -55) ODB++ coordinates (KiCad y = 55).  The island has
+no net, no via and no path to the ground plane, so it is the observation probe
+of the isolation null-control experiment.
 
 Run with the project venv:
 
@@ -20,6 +27,8 @@ Then export ODB++ with:
 
     kicad-cli pcb export odb examples/testboard/testboard.kicad_pcb \
         -o examples/testboard/odb/testboard.zip
+    kicad-cli pcb export odb examples/testboard/testboard_iso.kicad_pcb \
+        -o examples/testboard/odb/testboard_iso.zip
 """
 
 from __future__ import annotations
@@ -85,6 +94,12 @@ VIA_POSITIONS = (
 
 # Bottom ground plane inset from the board edge.
 PLANE_INSET = 0.3
+
+# Isolation-control variant: a floating, netless F.Cu copper island used as the
+# observation probe of the null-control experiment.  Coordinates here are KiCad
+# (y down); the ODB++ export places it at (70, -55).
+ISO_CENTER = (70.0, 55.0)
+ISO_SIZE = 6.0
 
 NET_GND = 1
 NET_SIG = {name: 2 + i for i, name in enumerate(TRACE_NETS)}
@@ -280,6 +295,37 @@ def via(at: tuple[float, float], tag: str) -> str:
     )
 
 
+def gr_poly_rect(
+    start: tuple[float, float],
+    end: tuple[float, float],
+    layer: str,
+    tag: str,
+) -> str:
+    """Emit a filled graphic rectangle (solid copper when *layer* is copper)."""
+    return "\n".join(
+        [
+            "(gr_poly",
+            indent("(pts", 1),
+            indent(
+                f"(xy {num(start[0])} {num(start[1])}) "
+                f"(xy {num(end[0])} {num(start[1])}) "
+                f"(xy {num(end[0])} {num(end[1])}) "
+                f"(xy {num(start[0])} {num(end[1])})",
+                2,
+            ),
+            indent(")", 1),
+            indent("(stroke", 1),
+            indent("(width 0)", 2),
+            indent("(type default)", 2),
+            indent(")", 1),
+            indent("(fill yes)", 1),
+            indent(f'(layer "{layer}")', 1),
+            indent(f'(uuid "{uid(tag)}")', 1),
+            ")",
+        ]
+    )
+
+
 def edge_line(
     start: tuple[float, float],
     end: tuple[float, float],
@@ -306,7 +352,7 @@ def edge_line(
 # ---------------------------------------------------------------------------
 
 
-def build_pcb() -> str:
+def build_pcb(iso: bool = False) -> str:
     # --- footprints -------------------------------------------------------
     j1_pads = [
         pad(
@@ -575,6 +621,18 @@ def build_pcb() -> str:
         ]
     )
 
+    extra_copper: list[str] = []
+    if iso:
+        half = ISO_SIZE / 2.0
+        extra_copper.append(
+            gr_poly_rect(
+                (ISO_CENTER[0] - half, ISO_CENTER[1] - half),
+                (ISO_CENTER[0] + half, ISO_CENTER[1] + half),
+                "F.Cu",
+                "iso-island",
+            )
+        )
+
     body = "\n\n".join(
         [
             title_block,
@@ -597,6 +655,7 @@ def build_pcb() -> str:
             *edge_cuts,
             *vias,
             *segments,
+            *extra_copper,
             zone,
         ]
     )
@@ -620,7 +679,7 @@ def build_pcb() -> str:
     )
 
 
-def build_project() -> dict:
+def build_project(filename: str = "testboard.kicad_pro") -> dict:
     return {
         "board": {
             "3dviewports": [],
@@ -641,7 +700,7 @@ def build_project() -> dict:
             "viewports": [],
         },
         "libraries": {"pinned_footprint_libs": [], "pinned_symbol_libs": []},
-        "meta": {"filename": "testboard.kicad_pro", "version": 1},
+        "meta": {"filename": filename, "version": 1},
         "net_settings": {
             "classes": [
                 {
@@ -677,6 +736,8 @@ def main() -> None:
     here = Path(__file__).resolve().parent
     pcb_path = here / "testboard.kicad_pcb"
     pro_path = here / "testboard.kicad_pro"
+    iso_pcb_path = here / "testboard_iso.kicad_pcb"
+    iso_pro_path = here / "testboard_iso.kicad_pro"
 
     pcb_path.write_text(build_pcb(), encoding="utf-8")
     pro_path.write_text(
@@ -685,6 +746,15 @@ def main() -> None:
     )
     print(f"wrote {pcb_path}")
     print(f"wrote {pro_path}")
+
+    iso_pcb_path.write_text(build_pcb(iso=True), encoding="utf-8")
+    iso_pro_path.write_text(
+        json.dumps(build_project("testboard_iso.kicad_pro"), indent=2, sort_keys=True)
+        + "\n",
+        encoding="utf-8",
+    )
+    print(f"wrote {iso_pcb_path}")
+    print(f"wrote {iso_pro_path}")
 
 
 if __name__ == "__main__":
