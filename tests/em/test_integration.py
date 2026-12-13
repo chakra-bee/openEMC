@@ -58,7 +58,25 @@ def test_testboard_sig1_to_ground_plane_coupling(
     config = replace(OpenEMCConfig(), scratch_dir=tmp_path)
     runner = Runner(config=config)
 
-    result = runner.run(board, stackup, ports, options)
+    progress_calls: list[tuple[float, str]] = []
+    result = runner.run(
+        board,
+        stackup,
+        ports,
+        options,
+        progress=lambda fraction, message: progress_calls.append((fraction, message)),
+    )
+
+    # --- live progress -----------------------------------------------------
+    assert progress_calls
+    assert progress_calls[0] == (0.0, "FDTD: operator build...")
+    fractions = [fraction for fraction, _message in progress_calls]
+    assert fractions == sorted(fractions), "live progress fractions must not go backwards"
+    assert all(0.0 <= fraction <= 1.0 for fraction in fractions)
+    assert any(
+        message.startswith("FDTD: ") and "timestep" in message
+        for _fraction, message in progress_calls
+    )
 
     # --- result files -----------------------------------------------------
     assert result.scratch_dir is not None

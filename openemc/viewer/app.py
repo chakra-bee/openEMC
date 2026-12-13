@@ -221,6 +221,7 @@ class ViewerApp(QtWidgets.QMainWindow):
         self.setWindowTitle(APP_TITLE)
         self.resize(1440, 900)
         self._build_ui()
+        self._build_status_bar()
         self._build_menus()
         self._connect_actions()
         self._show_empty_state()
@@ -254,6 +255,24 @@ class ViewerApp(QtWidgets.QMainWindow):
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
         splitter.setSizes([950, 490])
+
+    def _build_status_bar(self) -> None:
+        """Add the permanent run progress bar to the status bar.
+
+        The bar shows **absolute** run progress (0–1000 = 0–100 %); the
+        orchestrator already slices every stage to an absolute fraction, so the
+        viewer never rescales.  It is hidden while idle and shown in
+        indeterminate mode until the first fraction arrives.
+        """
+
+        self.progress_bar = QtWidgets.QProgressBar(self)
+        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setMinimumWidth(180)
+        self.progress_bar.setMaximumWidth(260)
+        self.progress_bar.setVisible(False)
+        self.statusBar().addPermanentWidget(self.progress_bar)
 
     def _build_prompt_page(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget(self.view_stack)
@@ -640,15 +659,38 @@ class ViewerApp(QtWidgets.QMainWindow):
         if running:
             self.run_button.setEnabled(False)
             self.run_button.setText("Running…")
+            # Indeterminate until the orchestrator reports the first fraction.
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.setValue(0)
+            self.progress_bar.setVisible(True)
             return
+        self.progress_bar.setVisible(False)
+        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setValue(0)
         self.run_button.setText("Run simulation")
         self._refresh_regions()
 
     def _on_pipeline_progress(self, stage: str, fraction: float | None, message: str) -> None:
+        """Show one orchestrator update in the status bar and progress bar.
+
+        *fraction* is already absolute for the whole run (0..1); it is shown
+        as-is (``fraction * 1000`` on the 0–1000 bar).  ``None`` switches the
+        bar to indeterminate mode.
+        """
+
         if fraction is None:
-            text = f"{stage}: {message}"
+            self.progress_bar.setRange(0, 0)
+            text = f"{stage}: {message}" if message else stage
         else:
-            text = f"{stage} ({fraction * 100:.0f}%) — {message}"
+            overall = min(max(float(fraction), 0.0), 1.0)
+            self.progress_bar.setRange(0, 1000)
+            self.progress_bar.setValue(round(overall * 1000))
+            text = (
+                f"{stage}: {message}"
+                if message
+                else f"{stage} ({overall * 100:.0f}%)"
+            )
+        self.progress_bar.setVisible(True)
         self.statusBar().showMessage(text)
         if hasattr(self, "region_hint"):
             self.region_hint.setText(text)
@@ -841,6 +883,7 @@ class ViewerApp(QtWidgets.QMainWindow):
         self.undo_button.setEnabled(False)
         self.clear_button.setEnabled(False)
         self.run_button.setEnabled(False)
+        self.progress_bar.setVisible(False)
         self.statusBar().showMessage("Ready — open an ODB++ file or directory to begin.")
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:

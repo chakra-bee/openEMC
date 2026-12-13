@@ -118,6 +118,37 @@ def test_pipeline_failure_re_enables_button(qapp, testboard_path, monkeypatch) -
         app.close()
 
 
+def test_progress_bar_shows_absolute_fractions_and_hides_when_idle(
+    qapp, testboard_path
+) -> None:
+    from openemc.viewer.app import ViewerApp
+
+    app = ViewerApp(testboard_path)
+    try:
+        assert app.progress_bar.isHidden() is True
+        assert app.progress_bar.maximum() == 1000
+
+        app._set_running_ui(True)
+        assert app.progress_bar.isHidden() is False
+        assert app.progress_bar.maximum() == 0  # indeterminate before first report
+
+        app._on_pipeline_progress("em", 0.42, "run 1/2: FDTD: 63%")
+        assert app.progress_bar.maximum() == 1000
+        assert app.progress_bar.value() == 420  # absolute: no viewer rescaling
+        assert "FDTD: 63%" in app.statusBar().currentMessage()
+        assert "FDTD: 63%" in app.region_hint.text()
+
+        app._on_pipeline_progress("em", 1.0, "2-port FDTD data ready")
+        assert app.progress_bar.value() == 1000
+
+        app._set_running_ui(False)
+        assert app.progress_bar.isHidden() is True
+        assert app.progress_bar.value() == 0
+        assert app.run_button.isEnabled() is False  # no picks yet
+    finally:
+        app.close()
+
+
 def test_build_scenario_model_matches_picks(qapp, testboard_path) -> None:
     from openemc.viewer.app import ViewerApp
 

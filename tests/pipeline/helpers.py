@@ -157,6 +157,22 @@ class FakeRunner:
         return self.result
 
 
+class EmittingRunner(FakeRunner):
+    """Fake runner that emits run-local FDTD progress fractions."""
+
+    def __init__(self, fractions: tuple[float, ...] = (0.0, 0.5, 1.0), **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.fractions = fractions
+        self.progress_calls = 0
+
+    def run(self, board, stackup, ports, options, *, progress=None, **_kwargs) -> EmResult:
+        if progress is not None:
+            for fraction in self.fractions:
+                self.progress_calls += 1
+                progress(fraction, f"FDTD: {fraction * 100:.0f}%")
+        return super().run(board, stackup, ports, options)
+
+
 class FakeOrchestrator:
     """Fast orchestrator used by the viewer wiring test."""
 

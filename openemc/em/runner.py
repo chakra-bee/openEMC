@@ -21,15 +21,18 @@ script converts to metres at the boundary.
 
 from __future__ import annotations
 
+import codecs
 import json
 import math
+import re
 import subprocess
+import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, TextIO
 from uuid import uuid4
 
 from openemc.board.stackup import Stackup
@@ -61,6 +64,32 @@ DEFAULT_END_TIME_FACTOR = 3.0
 
 #: Default subprocess timeout in seconds.
 DEFAULT_TIMEOUT_S = 3600.0
+
+#: Per-run progress callback: ``callback(fraction, message)``.
+#:
+#: *fraction* is in ``[0, 1]`` and covers this single FDTD run only; *message*
+#: is a short human-readable line.  The callback is invoked from the background
+#: reader thread that drains the openEMS pipe (never from the GUI thread), so
+#: implementations must be thread-safe and cheap -- typically they should only
+#: emit a queued Qt signal or append to a lock-protected list.
+ProgressCallback = Callable[[float, str], None]
+
+#: One openEMS stdout progress line, e.g.
+#: ``[@   41s] Timestep:   15982 || Speed: 85.5 MC/s (365 TS/s) || Energy: ~1.9e-13 (-12.02dB)``.
+_TIMESTEP_RE = re.compile(r"\[@[^\]]*\]\s*Timestep:\s*(\d+)")
+#: Throughput in the ``(... TS/s)`` field of a progress line.
+_SPEED_TS_RE = re.compile(r"\(\s*([0-9]+(?:\.[0-9]+)?)\s*TS/s\s*\)")
+#: Energy in dB from the ``Energy: ~1e-13 (-12.02dB)`` field.
+_ENERGY_DB_RE = re.compile(r"Energy:.*?\(\s*([-+]?\s*[0-9.]+)\s*dB\s*\)")
+#: Actual engine timestep header: ``Timestep (s)\t\t: 8.16499e-14``.
+_DT_HEADER_RE = re.compile(r"\bTimestep \(s\)\s*:\s*([-+]?[0-9.]+(?:[eE][-+]?[0-9]+)?)")
+#: Alternative actual-timestep line: ``FDTD timestep is: 8.16499e-14 s; ...``.
+_DT_ALT_RE = re.compile(r"\bFDTD timestep is:\s*([-+]?[0-9.]+(?:[eE][-+]?[0-9]+)?)")
+#: Engine-reported step total: ``Max. number of timesteps: 29393 ( --> ...)``.
+_MAX_STEPS_RE = re.compile(r"Max\. number of timesteps:\s*(\d+)")
+
+#: Line terminators used by the engine: plain ``\n`` or in-place ``\r`` updates.
+_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
 
 
 class EmRunnerError(RuntimeError):
@@ -284,6 +313,226 @@ def _tail(path: Path, *, lines: int = 40) -> str:
     except OSError:
         return ""
     return "\n".join(content[-lines:])
+
+
+def estimate_total_steps(
+    nr_ts: int,
+    timestep_s: float,
+    max_time_s: float | None,
+) -> int:
+    """Estimate the number of FDTD timesteps a run will execute.
+
+    The generated script passes ``NrTS`` as a safety cap **and** calls
+    ``SetMaxTime``; openEMS therefore stops at whichever comes first.  The cap
+    is deliberately generous (three simulated pulse lengths), so the effective
+    total is normally ``ceil(max_time_s / dt)``.  When the engine prints its own
+    ``Max. number of timesteps`` line that value wins instead (see
+    :class:`FdtdProgressParser`).
+
+    Parameters
+    ----------
+    nr_ts:
+        ``NrTS`` cap embedded in the generated script.
+    timestep_s:
+        CFL timestep estimate (or the actual engine timestep once parsed).
+    max_time_s:
+        ``SetMaxTime`` duration in seconds, or ``None``/``0`` when unset.
+    """
+
+    if max_time_s is not None and max_time_s > 0.0 and timestep_s > 0.0:
+        by_time = math.ceil(max_time_s / timestep_s)
+        return max(1, min(int(nr_ts), by_time))
+    return max(1, int(nr_ts))
+
+
+def _format_eta(seconds: float) -> str:
+    """Format an ETA in seconds as ``25s``, ``1m05s`` or ``1h02m``."""
+
+    total = max(0, round(seconds))
+    if total < 60:
+        return f"{total}s"
+    minutes, total = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes}m{total:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h{minutes:02d}m"
+
+
+class FdtdProgressParser:
+    """Incrementally turn openEMS console lines into progress updates.
+
+    Feed complete lines (the reader thread splits them on ``\\r``, ``\\n`` or
+    ``\\r\\n``) via :meth:`feed`.  The parser learns the real timestep from the
+    ``Timestep (s)`` header and the engine's exact step count from
+    ``Max. number of timesteps``; until then it uses the caller's CFL estimate.
+
+    Parameters
+    ----------
+    nr_ts:
+        Step cap embedded in the generated script (fallback total).
+    timestep_s:
+        CFL timestep estimate in seconds (fallback total).
+    max_time_s:
+        ``SetMaxTime`` duration in seconds, if any.
+    callback:
+        Optional ``callback(fraction, message)``; called from
+        :meth:`feed` (normally the pipe-reader thread).
+
+    Attributes
+    ----------
+    total_steps:
+        Current best total-step estimate.
+    timestep_s:
+        Current best timestep (estimate first, engine value after the header).
+    started:
+        ``True`` once a live ``Timestep:`` line was seen.
+    """
+
+    def __init__(
+        self,
+        *,
+        nr_ts: int,
+        timestep_s: float,
+        max_time_s: float | None,
+        callback: ProgressCallback | None = None,
+    ) -> None:
+        self._nr_ts = max(1, int(nr_ts))
+        self._max_time_s = max_time_s if max_time_s is not None else 0.0
+        self.timestep_s = timestep_s
+        self.total_steps = estimate_total_steps(
+            self._nr_ts, self.timestep_s, self._max_time_s
+        )
+        self._total_is_estimate = True
+        self.started = False
+        self._callback = callback
+
+    @property
+    def total_is_estimate(self) -> bool:
+        """``True`` while :attr:`total_steps` is a derived estimate."""
+
+        return self._total_is_estimate
+
+    def _update_total(self) -> None:
+        if self._total_is_estimate:
+            self.total_steps = estimate_total_steps(
+                self._nr_ts, self.timestep_s, self._max_time_s
+            )
+
+    def feed(self, line: str) -> tuple[float, str] | None:
+        """Consume one line; return and report ``(fraction, message)`` if live.
+
+        Lines without a ``Timestep:`` field update the timestep/total estimate
+        and return ``None``.  The fraction is clamped to ``[0, 1]``.
+        """
+
+        if not line:
+            return None
+
+        match = _DT_HEADER_RE.search(line) or _DT_ALT_RE.search(line)
+        if match:
+            try:
+                value = float(match.group(1))
+            except ValueError:
+                value = 0.0
+            if value > 0.0:
+                self.timestep_s = value
+                self._update_total()
+            return None
+
+        match = _MAX_STEPS_RE.search(line)
+        if match:
+            total = int(match.group(1))
+            if total > 0:
+                self.total_steps = total
+                self._total_is_estimate = False
+            return None
+
+        match = _TIMESTEP_RE.search(line)
+        if not match:
+            return None
+        timestep = int(match.group(1))
+        self.started = True
+
+        fraction = timestep / self.total_steps if self.total_steps > 0 else 0.0
+        fraction = min(max(fraction, 0.0), 1.0)
+
+        speed_match = _SPEED_TS_RE.search(line)
+        speed = float(speed_match.group(1)) if speed_match else None
+        energy_match = _ENERGY_DB_RE.search(line)
+        energy_db = (
+            float(energy_match.group(1).replace(" ", "")) if energy_match else None
+        )
+        if energy_db == 0.0:
+            energy_db = 0.0  # normalise signed zero from "(- 0.00dB)"
+
+        message = self._message(timestep, fraction, speed, energy_db)
+        if self._callback is not None:
+            self._callback(fraction, message)
+        return fraction, message
+
+    def _message(
+        self,
+        timestep: int,
+        fraction: float,
+        speed_ts: float | None,
+        energy_db: float | None,
+    ) -> str:
+        total = f"~{self.total_steps}" if self._total_is_estimate else str(self.total_steps)
+        details = [f"timestep {timestep}/{total}"]
+        if speed_ts is not None:
+            details.append(f"{speed_ts:.0f} TS/s")
+        if energy_db is not None:
+            details.append(f"energy {energy_db:.1f}dB")
+        if speed_ts is not None and speed_ts > 0.0:
+            remaining = max(self.total_steps - timestep, 0)
+            details.append(f"ETA ~{_format_eta(remaining / speed_ts)}")
+        return f"FDTD: {round(fraction * 100):.0f}% ({', '.join(details)})"
+
+
+def _split_stream_lines(text: str) -> tuple[list[str], str]:
+    """Split *text* on ``\\r``/``\\n``, returning ``(complete_lines, remainder)``."""
+
+    parts = _LINE_BREAK_RE.split(text)
+    return parts[:-1], parts[-1]
+
+
+def _drain_stream(
+    stream: BinaryIO,
+    log_handle: TextIO,
+    parser: FdtdProgressParser | None = None,
+) -> None:
+    """Copy *stream* to *log_handle* and feed complete lines to *parser*.
+
+    Runs in a dedicated reader thread.  Handles openEMS' in-place ``\\r``
+    progress updates as well as plain newline-terminated lines and keeps the
+    ``runner.log`` tee byte-for-byte equivalent to the historical
+    ``subprocess.run(stdout=log)`` behaviour.
+    """
+
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    pending = ""
+    while True:
+        chunk = stream.read1(4096) if hasattr(stream, "read1") else stream.read(4096)
+        if not chunk:
+            break
+        text = decoder.decode(chunk)
+        log_handle.write(text)
+        log_handle.flush()
+        pending += text
+        lines, pending = _split_stream_lines(pending)
+        if parser is not None:
+            for line in lines:
+                parser.feed(line)
+        # Guard against a pathological stream without any line break.
+        if len(pending) > 64_000:
+            pending = pending[-64_000:]
+    tail = decoder.decode(b"", final=True)
+    if tail:
+        log_handle.write(tail)
+        log_handle.flush()
+        pending += tail
+    if parser is not None and pending:
+        parser.feed(pending)
 
 
 def _build_spec(
@@ -641,8 +890,20 @@ class Runner:
         options: RunOptions | None = None,
         *,
         run_dir: str | Path | None = None,
+        progress: ProgressCallback | None = None,
     ) -> EmResult:
         """Run one FDTD simulation and return the loaded :class:`EmResult`.
+
+        Parameters
+        ----------
+        progress:
+            Optional ``callback(fraction, message)`` reporting live progress
+            **within this run** (``0..1``).  A ``0.0`` "operator build…" update
+            is sent immediately; live ``Timestep:`` lines then yield updates
+            such as ``"FDTD: 63% (timestep 15982/~24000, 365 TS/s, energy
+            -12.0dB, ETA ~25s)"``.  The callback fires from the pipe-reader
+            thread, not the caller's thread, so it must be thread-safe and
+            cheap (the viewer uses queued Qt signals).
 
         Raises
         ------
@@ -664,32 +925,62 @@ class Runner:
         generated.sim_dir.mkdir(parents=True, exist_ok=True)
 
         command = [str(self.python), str(generated.script_path), str(generated.sim_dir)]
+        parser: FdtdProgressParser | None = None
+        if progress is not None:
+            fdtd = config["fdtd"]
+            parser = FdtdProgressParser(
+                nr_ts=int(fdtd["nr_ts"]),
+                timestep_s=float(plan.stats.timestep_s),
+                max_time_s=float(fdtd.get("max_time_s") or 0.0),
+                callback=progress,
+            )
+            progress(0.0, "FDTD: operator build...")
+
         started = time.monotonic()
         try:
             with generated.log_path.open("w", encoding="utf-8") as log_handle:
-                completed = subprocess.run(
+                process = subprocess.Popen(
                     command,
                     cwd=generated.run_dir,
-                    stdout=log_handle,
+                    stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
-                    timeout=options.timeout_s,
-                    check=False,
                 )
-        except subprocess.TimeoutExpired as exc:
-            tail = _tail(generated.log_path)
+                assert process.stdout is not None  # PIPE guarantees a stream
+                reader = threading.Thread(
+                    target=_drain_stream,
+                    args=(process.stdout, log_handle, parser),
+                    name="openemc-openems-reader",
+                    daemon=True,
+                )
+                reader.start()
+                try:
+                    returncode = process.wait(timeout=options.timeout_s)
+                except subprocess.TimeoutExpired as exc:
+                    process.kill()
+                    process.wait()
+                    reader.join(timeout=10.0)
+                    tail = _tail(generated.log_path)
+                    raise EmRunnerError(
+                        f"openEMS run exceeded the {options.timeout_s:.0f} s timeout; "
+                        f"see {generated.log_path}",
+                        log_path=generated.log_path,
+                        log_tail=tail,
+                    ) from exc
+                finally:
+                    reader.join(timeout=10.0)
+                    process.stdout.close()
+        except OSError as exc:
             raise EmRunnerError(
-                f"openEMS run exceeded the {options.timeout_s:.0f} s timeout; "
-                f"see {generated.log_path}",
+                f"could not start openEMS: {exc}; see {generated.log_path}",
                 log_path=generated.log_path,
-                log_tail=tail,
             ) from exc
         wall_time = time.monotonic() - started
 
-        if completed.returncode != 0:
+        if returncode != 0:
             tail = _tail(generated.log_path)
             raise EmRunnerError(
-                f"openEMS exited with code {completed.returncode}; see {generated.log_path}",
-                returncode=completed.returncode,
+                f"openEMS exited with code {returncode}; see {generated.log_path}",
+                returncode=returncode,
                 log_path=generated.log_path,
                 log_tail=tail,
             )
@@ -701,7 +992,7 @@ class Runner:
             raise EmRunnerError(
                 f"openEMS finished but results could not be loaded: {exc}; "
                 f"see {generated.log_path}",
-                returncode=completed.returncode,
+                returncode=returncode,
                 log_path=generated.log_path,
                 log_tail=tail,
             ) from exc
@@ -748,8 +1039,11 @@ __all__ = [
     "DEFAULT_FMAX_HZ",
     "DEFAULT_TIMEOUT_S",
     "EmRunnerError",
+    "FdtdProgressParser",
     "GeneratedRun",
+    "ProgressCallback",
     "RunOptions",
     "Runner",
+    "estimate_total_steps",
     "render_runner_script",
 ]

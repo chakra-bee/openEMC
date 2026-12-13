@@ -9,6 +9,7 @@ import pytest
 
 from openemc.pipeline import Orchestrator, PipelineError, RunResult, Scenario, spice_stage
 from tests.pipeline.helpers import (
+    EmittingRunner,
     FakeRunner,
     make_fake_em_result,
     make_fake_spice_stage_result,
@@ -109,6 +110,43 @@ def test_esd_stage_order_progress_and_bounce_metrics(
     assert any("[spice]" in line for line in result.log)
     assert "bounce peak" in result.summary_text()
     assert "gun=4.0 kV" in result.summary_text()
+
+
+def test_live_progress_maps_to_absolute_run_slices(esd_scenario, fake_spice) -> None:
+    """Runner fractions land inside 8–45 % / 45–80 % with run prefixes."""
+
+    runner = EmittingRunner()
+    orchestrator = Orchestrator(runner=runner, spice_runner=object(), disk_cache=False)
+    events: list[tuple[str, float | None, str]] = []
+
+    orchestrator.run(esd_scenario, progress=lambda *event: events.append(event))
+
+    assert runner.progress_calls == 6  # three updates per excitation direction
+    fractions = [fraction for _stage, fraction, _message in events if fraction is not None]
+    assert fractions == sorted(fractions)
+
+    fdtd = [(f, m) for stage, f, m in events if stage == "em" and "FDTD:" in m]
+    assert [round(fraction, 4) for fraction, _message in fdtd] == [
+        0.08,
+        0.265,
+        0.45,
+        0.45,
+        0.625,
+        0.80,
+    ]
+    assert [message for _fraction, message in fdtd] == [
+        "run 1/2: FDTD: 0%",
+        "run 1/2: FDTD: 50%",
+        "run 1/2: FDTD: 100%",
+        "run 2/2: FDTD: 0%",
+        "run 2/2: FDTD: 50%",
+        "run 2/2: FDTD: 100%",
+    ]
+
+    spice = [(f, m) for stage, f, m in events if stage == "spice"]
+    assert [round(fraction, 4) for fraction, _message in spice] == [0.80, 0.82, 0.86, 0.97]
+    assert "gun" in spice[0][1]
+    assert "ngspice finished" in spice[-1][1]
 
 
 def test_spice_option_change_does_not_rerun_fdtd(

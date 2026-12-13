@@ -8,7 +8,7 @@ import pytest
 
 from openemc.config import OpenEMCConfig
 from openemc.pipeline import Orchestrator, PipelineError, RunResult, Scenario
-from tests.pipeline.helpers import FakeRunner
+from tests.pipeline.helpers import EmittingRunner, FakeRunner, make_fake_em_result
 
 
 def test_stage_order_progress_and_metrics(testboard_scenario, fake_runner) -> None:
@@ -167,3 +167,50 @@ def test_progress_callback_is_optional_and_robust(testboard_scenario, fake_runne
     orchestrator = Orchestrator(runner=fake_runner, disk_cache=False)
     result = orchestrator.run(testboard_scenario, progress=None)
     assert result.metrics["probe_port"] == 2
+
+
+def test_signaling_live_progress_uses_single_8_to_97_slice(testboard_scenario) -> None:
+    """A signaling run has one FDTD run spanning 8 %–97 % and no run prefix."""
+
+    runner = EmittingRunner()
+    orchestrator = Orchestrator(runner=runner, disk_cache=False)
+    events: list[tuple[str, float | None, str]] = []
+
+    orchestrator.run(testboard_scenario, progress=lambda *event: events.append(event))
+
+    fdtd = [(f, m) for stage, f, m in events if stage == "em" and m.startswith("FDTD:")]
+    assert [round(fraction, 4) for fraction, _message in fdtd] == [0.08, 0.525, 0.97]
+    assert [message for _fraction, message in fdtd] == [
+        "FDTD: 0%",
+        "FDTD: 50%",
+        "FDTD: 100%",
+    ]
+
+    fractions = [fraction for _stage, fraction, _message in events if fraction is not None]
+    assert fractions == sorted(fractions)
+    assert fractions[-1] == 1.0
+
+
+def test_runner_without_progress_kwarg_still_runs(testboard_scenario) -> None:
+    """Old custom runners (no ``progress`` parameter) remain supported."""
+
+    class LegacyRunner:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.result = make_fake_em_result()
+
+        def run(self, board, stackup, ports, options):
+            self.calls += 1
+            return self.result
+
+    legacy = LegacyRunner()
+    orchestrator = Orchestrator(runner=legacy, disk_cache=False)
+    events: list[tuple[str, float | None, str]] = []
+
+    result = orchestrator.run(
+        testboard_scenario, progress=lambda *event: events.append(event)
+    )
+
+    assert legacy.calls == 1
+    assert result.em_result is legacy.result
+    assert any(stage == "analysis" for stage, _f, _m in events)

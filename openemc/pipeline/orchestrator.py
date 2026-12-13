@@ -26,8 +26,26 @@ The board import is additionally keyed on the file mtime/size.  When
 Progress
 --------
 The optional callback receives ``(stage, progress, message)`` where *progress*
-is a fraction in ``[0, 1]`` (or ``None`` for an indeterminate update) and
-*message* is a short human-readable line suitable for a status bar.
+is an **absolute** fraction in ``[0, 1]`` for the whole run (or ``None`` for an
+indeterminate update) and *message* is a short human-readable line suitable for
+a status bar.  The slices are fixed up front so a progress bar moves smoothly
+and never goes backwards:
+
+* import: 0 % – 2 %
+* stackup: 2 % – 4 %
+* regions: 4 % – 6 %
+* ports: 6 % – 8 %
+* EM run 1 (port 1 driven): 8 % – 45 %
+* EM run 2 (port 2 driven): 45 % – 80 %
+* spice (gun model → deck → ngspice): 80 % – 97 %
+* analysis: 97 % – 100 %
+
+``signaling`` has no second excitation and no SPICE stage, so its single FDTD
+run occupies 8 %–97 %.  Live openEMS progress from
+:meth:`openemc.em.runner.Runner.run` is forwarded inside each run's slice and
+the runner's message is passed through (prefixed with ``run 1/2`` / ``run 2/2``
+when there are two runs).  Every fraction is already absolute; consumers (the
+viewer) display it directly and must not rescale per stage.
 
 All coordinates are millimetres and all EM/analysis quantities SI (seconds,
 volts, hertz).  Failures are raised as :class:`PipelineError` carrying the stage
@@ -37,6 +55,7 @@ name, with the original exception chained for diagnostics.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import shutil
 import time
@@ -69,6 +88,26 @@ DEFAULT_SNAP_TOLERANCE_MM = 1.0
 
 #: Stage names, in execution order.  ``spice`` runs only for ``esd_bounce``.
 STAGES = ("import", "stackup", "regions", "ports", "em", "spice", "analysis")
+
+#: Absolute ``(start, end)`` progress fractions for each stage (see module docstring).
+STAGE_PROGRESS: dict[str, tuple[float, float]] = {
+    "import": (0.00, 0.02),
+    "stackup": (0.02, 0.04),
+    "regions": (0.04, 0.06),
+    "ports": (0.06, 0.08),
+    "em": (0.08, 0.80),
+    "spice": (0.80, 0.97),
+    "analysis": (0.97, 1.00),
+}
+
+#: ``esd_bounce`` first excitation (port 1 driven) slice.
+EM_RUN1_PROGRESS = (0.08, 0.45)
+
+#: ``esd_bounce`` reverse excitation (port 2 driven) slice.
+EM_RUN2_PROGRESS = (0.45, 0.80)
+
+#: ``signaling`` single-run slice (no SPICE stage, so it may run to 97 %).
+EM_SINGLE_PROGRESS = (0.08, 0.97)
 
 #: Directory below the config scratch root used for the on-disk EM cache.
 CACHE_DIR_NAME = "openemc_cache"
@@ -434,6 +473,27 @@ def _digest(*parts: Any) -> str:
     return hasher.hexdigest()
 
 
+def _accepts_keyword(method: Any, name: str) -> bool:
+    """Return ``True`` when *method* accepts keyword argument *name*."""
+
+    try:
+        parameters = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in parameters:
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
+def _clip(fraction: float, low: float = 0.0, high: float = 1.0) -> float:
+    """Clamp *fraction* to ``[low, high]``."""
+
+    return min(max(float(fraction), low), high)
+
+
 class Orchestrator:
     """Execute scenarios with stage-wise caching and progress reporting.
 
@@ -538,40 +598,49 @@ class Orchestrator:
         if not str(scenario.board).strip():
             raise PipelineError("import", "scenario has no board path")
 
+        import_start, import_end = STAGE_PROGRESS["import"]
+        stackup_start, stackup_end = STAGE_PROGRESS["stackup"]
+        regions_start, regions_end = STAGE_PROGRESS["regions"]
+        ports_start, ports_end = STAGE_PROGRESS["ports"]
+
         # 1. import ------------------------------------------------------
-        notify("import", 0.0, f"Importing board {board_path}")
+        notify("import", import_start, f"Importing board {board_path}")
         stage_start = time.monotonic()
         board, board_key = self._import_board(board_path)
         stage_times["import"] = time.monotonic() - stage_start
         notify(
             "import",
-            0.05,
+            import_end,
             f"Board {board.name or board_path.name}: "
             f"{len(board.copper_layers)} copper layer(s), {len(board.nets)} net(s)",
         )
 
         # 2. stackup -----------------------------------------------------
-        notify("stackup", 0.05, "Building stackup")
+        notify("stackup", stackup_start, "Building stackup")
         stage_start = time.monotonic()
         stackup, notes = self._build_stackup(board, board_key)
         stage_times["stackup"] = time.monotonic() - stage_start
         for note in notes:
             log.append(f"[stackup] {note}")
-        notify("stackup", 0.10, f"Stackup: {len(stackup)} layer(s), {len(notes)} note(s)")
+        notify(
+            "stackup",
+            stackup_end,
+            f"Stackup: {len(stackup)} layer(s), {len(notes)} note(s)",
+        )
 
         # 3. regions -----------------------------------------------------
-        notify("regions", 0.10, "Resolving picked regions")
+        notify("regions", regions_start, "Resolving picked regions")
         stage_start = time.monotonic()
         regions = self._resolve_regions(board, stackup, scenario, scenario_hash, board_key)
         stage_times["regions"] = time.monotonic() - stage_start
-        notify("regions", 0.15, f"{len(regions)} region(s) ready")
+        notify("regions", regions_end, f"{len(regions)} region(s) ready")
 
         # 4. ports -------------------------------------------------------
-        notify("ports", 0.15, "Creating lumped ports")
+        notify("ports", ports_start, "Creating lumped ports")
         stage_start = time.monotonic()
         ports = self._build_ports(board, stackup, regions, scenario_hash, board_key)
         stage_times["ports"] = time.monotonic() - stage_start
-        notify("ports", 0.20, ", ".join(f"{port.name} ({port.kind})" for port in ports))
+        notify("ports", ports_end, ", ".join(f"{port.name} ({port.kind})" for port in ports))
 
         # 5. EM ----------------------------------------------------------
         options = self._run_options(scenario)
@@ -585,6 +654,7 @@ class Orchestrator:
             board_key,
             esd=esd,
             notify=notify,
+            progress=progress,
             stage_times=stage_times,
         )
 
@@ -602,11 +672,8 @@ class Orchestrator:
             )
 
         # 7. analysis ----------------------------------------------------
-        notify(
-            "analysis",
-            0.95 if esd else 0.90,
-            "Computing spectra and metrics",
-        )
+        analysis_start, analysis_end = STAGE_PROGRESS["analysis"]
+        notify("analysis", analysis_start, "Computing spectra and metrics")
         stage_start = time.monotonic()
         try:
             metrics = self._analyse(scenario, em_result)
@@ -620,7 +687,7 @@ class Orchestrator:
         except Exception as exc:
             raise PipelineError("analysis", f"analysis failed: {exc}", cause=exc) from exc
         stage_times["analysis"] = time.monotonic() - stage_start
-        notify("analysis", 0.98, metrics_summary(metrics))
+        notify("analysis", analysis_end, metrics_summary(metrics))
 
         artifacts: dict[str, str] = {}
         scratch = getattr(em_result, "scratch_dir", None)
@@ -670,6 +737,7 @@ class Orchestrator:
         *,
         esd: bool,
         notify: Callable[[str, float | None, str], None],
+        progress: ProgressCallback | None = None,
         stage_times: dict[str, float],
     ) -> tuple[EmResult, EmResult | None, list[str]]:
         """Run one or two FDTD simulations (two for a 2-port ESD model).
@@ -678,10 +746,15 @@ class Orchestrator:
         digest of the board, the exact port set (including which port is
         driven) and the EM options.  A SPICE-only option change therefore
         reuses both FDTD results.
+
+        Each run occupies a fixed absolute slice (:data:`EM_RUN1_PROGRESS`,
+        :data:`EM_RUN2_PROGRESS`, or :data:`EM_SINGLE_PROGRESS` for
+        ``signaling``); the runner's live ``progress(fraction, message)`` is
+        rescaled into that slice and forwarded through ``notify``.
         """
 
-        plan: list[tuple[list[Any], str, float, float]] = [
-            (ports, "port 1 excitation", 0.20, 0.50 if esd else 0.90)
+        plan: list[tuple[list[Any], str, tuple[float, float]]] = [
+            (ports, "port 1 excitation", EM_RUN1_PROGRESS if esd else EM_SINGLE_PROGRESS)
         ]
         if esd:
             if len(ports) != 2:
@@ -694,12 +767,13 @@ class Orchestrator:
                 replace(ports[0], kind="probe"),
                 replace(ports[1], kind="excite"),
             ]
-            plan.append((reverse_ports, "port 2 excitation", 0.50, 0.85))
+            plan.append((reverse_ports, "port 2 excitation", EM_RUN2_PROGRESS))
 
         results: list[EmResult] = []
         keys: list[str] = []
         elapsed_total = 0.0
-        for run_ports, label, start_fraction, done_fraction in plan:
+        run_count = len(plan)
+        for index, (run_ports, label, (start_fraction, done_fraction)) in enumerate(plan):
             key = _digest(
                 board_key,
                 [port.as_dict() for port in run_ports],
@@ -726,11 +800,31 @@ class Orchestrator:
                 start_fraction,
                 f"Running openEMS FDTD ({label}); this may take a while",
             )
+
+            def forward_run_progress(
+                fraction: float,
+                message: str,
+                *,
+                _start: float = start_fraction,
+                _done: float = done_fraction,
+                _index: int = index,
+            ) -> None:
+                """Map one run-local fraction into its absolute slice."""
+
+                overall = _start + (_done - _start) * _clip(fraction)
+                prefix = f"run {_index + 1}/{run_count}: " if run_count > 1 else ""
+                notify("em", _clip(overall, _start, _done), prefix + message)
+
+            runner = self._active_runner()
+            callback = forward_run_progress if progress is not None else None
             stage_start = time.monotonic()
             try:
-                value = self._active_runner().run(
-                    board, stackup, run_ports, options
-                )
+                if callback is not None and _accepts_keyword(runner.run, "progress"):
+                    value = runner.run(
+                        board, stackup, run_ports, options, progress=callback
+                    )
+                else:
+                    value = runner.run(board, stackup, run_ports, options)
             except PipelineError:
                 raise
             except Exception as exc:
@@ -751,7 +845,8 @@ class Orchestrator:
 
         stage_times["em"] = elapsed_total
         if esd:
-            notify("em", 0.88, "2-port FDTD data ready (forward + reverse excitation)")
+            em_end = STAGE_PROGRESS["em"][1]
+            notify("em", em_end, "2-port FDTD data ready (forward + reverse excitation)")
             return results[0], results[1], keys
         return results[0], None, keys
 
@@ -775,14 +870,19 @@ class Orchestrator:
         spice_key = _digest(
             em_keys[0], em_keys[1], scenario.spice, scenario.name
         )
+        spice_start, spice_end = STAGE_PROGRESS["spice"]
         cached = self._memo.get(("spice", spice_key))
         if cached is not None:
             stage_times["spice"] = 0.0
-            notify("spice", 0.94, "Reusing cached SPICE result")
+            notify("spice", spice_end, "Reusing cached SPICE result")
             return cached
 
         directory = self.cache_root / spice_key / "spice"
-        notify("spice", 0.90, "Fitting the board model and running ngspice")
+        # ngspice itself is very short; these text milestones make the coarse
+        # 80 %-97 % slice meaningful without instrumenting spice_stage.
+        notify("spice", spice_start, "Building the IEC 61000-4-2 gun model")
+        notify("spice", 0.82, "Vector-fitting the board and writing the deck")
+        notify("spice", 0.86, "Running the ngspice transient")
         stage_start = time.monotonic()
         try:
             data = spice_stage.run_esd_stage(
@@ -800,7 +900,7 @@ class Orchestrator:
         self._memo[("spice", spice_key)] = data
         notify(
             "spice",
-            0.94,
+            spice_end,
             f"ngspice finished in {stage_times['spice']:.2f} s "
             f"({len(getattr(data.result, 'variables', ()))} vector(s))",
         )
@@ -1083,7 +1183,11 @@ def _coupling_or_none(em_result: EmResult, probe: Any, source: Any) -> float | N
 __all__ = [
     "CACHE_DIR_NAME",
     "DEFAULT_SNAP_TOLERANCE_MM",
+    "EM_RUN1_PROGRESS",
+    "EM_RUN2_PROGRESS",
+    "EM_SINGLE_PROGRESS",
     "STAGES",
+    "STAGE_PROGRESS",
     "Orchestrator",
     "PipelineError",
     "ProgressCallback",
