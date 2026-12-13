@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "name": "hackrf-one-usb-shield-esd",
+  "notes": "ESD onto the HackRF One micro-USB connector shield tab (J1 pad 6, net USB_SHIELD), observing the solid inner GND plane (C2) mid-board against the VAA power plane (C3) 56 mm away. 4 kV IEC 61000-4-2 contact discharge, 4-layer HackRF One (CERN-OHL-P v2). Board data is not committed; fetch it with the commands in this directory's README.md.",
+  "board": "external/agni-samples/odb/kicad/hackrf-one.odb.tgz",
+  "workflow": "esd_bounce",
+  "regions": [
+    {
+      "name": "ESD_USB_SHIELD",
+      "kind": "injection",
+      "x": 178.85,
+      "y": -123.062,
+      "z": 1.5814,
+      "layer": "C1F",
+      "net": "/mcu/usb/power/USB_SHIELD",
+      "radius": 0.5,
+      "component": "J1",
+      "pin": "6",
+      "distance": 0.0,
+      "snapped": true
+    },
+    {
+      "name": "GND_MIDBOARD",
+      "kind": "observation",
+      "x": 120.0,
+      "y": -140.0,
+      "z": 1.3459,
+      "layer": "C2",
+      "net": "GND",
+      "radius": 0.5,
+      "component": null,
+      "pin": null,
+      "distance": 0.0,
+      "snapped": true
+    }
+  ],
+  "em": {
+    "cell_size_mm": 1.5,
+    "padding_mm": 5.0,
+    "fmax_hz": 10000000000.0,
+    "end_time_s": 5e-09,
+    "region_mm": [112.0, -150.0, 180.0, -114.0],
+    "num_threads": 4,
+    "timeout_s": 600.0,
+    "verbose": 2,
+    "refine_thin_features": false,
+    "refine_vias": false
+  },
+  "spice": {
+    "voltage_kv": 4.0
+  }
+}

@@ -105,6 +105,63 @@ vector-fit rework gave −5.55 mV / +6.33 mV with otherwise identical FDTD
 metrics. Re-run the scenario after that change lands and record the number
 from the committed implementation.
 
+## Strike comparison
+
+Two further 4 kV strikes use the same probe region and the same `em` options, so
+their numbers are directly comparable: the micro-USB **shield** (chassis path)
+and an MCU **GND** pin (direct plane injection). The HackRF One BOM places
+**U23 = LPC4320FBD144** in a 144-lead LQFP (not the LPC4321 sometimes cited);
+pin 134 is a GND pin on its package edge.
+
+| Strike | Injection point | Layer / net / pin | Probe distance | FDTD coupling | SPICE trough | SPICE rebound | FDTD delay | Cells | Wall (cold) |
+|---|---|---|---|---|---|---|---|---|---|
+| USB **D+** | (175.975, −124.000) mm | `C1F` / `Net-(J1-Pad3)` / J1-14 | 58.2 mm | 8.97 × 10⁻⁴ | −1.53 mV @ 0.42 ns | +6.86 mV @ 1.92 ns | 0.29 ns | 21,384 | 27.4 s |
+| USB **shield** | (178.850, −123.062) mm | `C1F` / `USB_SHIELD` / J1-6 | 61.2 mm | **1.06 × 10⁻³** | **−8.35 mV @ 0.43 ns** | +8.78 mV @ 0.51 ns | 0.29 ns | 22,440 | 44.9 s |
+| **MCU GND** | (160.031, −144.918) mm | `C1F` / `GND` / U23-134 | 40.3 mm | 5.68 × 10⁻⁴ | −3.89 mV @ 2.87 ns | **+20.15 mV @ 2.17 ns** | 1.05 ns | 22,440 | 42.9 s |
+
+Wall times are whole cold runs (board import, both FDTD directions and ngspice);
+the two new scenarios include a full port/mesh build. The cell count differs
+slightly from the D+ run because the openEMS mesh is seeded from the port
+footprint (J1-3 is a 0.20 mm pad, J1-6 a 1.0 mm shell tab, U23-134 a 0.25 mm
+lead). All three strikes sit well inside the same coupling window; the probe at
+(120, −140) mm is 40–61 mm away.
+
+**What each strike exercises.**
+
+- **D+ (data pin):** a signal pad over the `C2` plane, i.e. a true pin-to-plane
+  discharge. None of the strike current has a local ground return at the
+  connector, so it is forced through the board's ground system before it can
+  spread — a local launch plus plane transport.
+- **Shield (chassis coupling):** a shell tab on `USB_SHIELD` at the board edge,
+  again 0.21 mm above the `C2` plane. This is the largest injected current
+  (source peak 3.09 mV vs 1.90 mV for D+) and the largest FDTD coupling: the
+  wide tab launches a broader plane wave. The connector body itself is not
+  modelled (M1), so this is the shield-net-to-plane path, not a full chassis
+  model.
+- **MCU GND (direct plane injection):** a ground lead of the digital core
+  stitched straight into the plane network. The single-Gaussian FDTD coupling is
+  the *lowest* of the three because a GND pin is locally shunted — the closest
+  `C1F`–`C4B` ground via is only 1.5 mm from U23-134 — so the strike current
+  returns locally instead of being funnelled toward mid-board. The full-board
+  ngspice response tells the complementary story: the MCU strike has the
+  largest late rebound (+20.15 mV), a low-impedance direct drive of the plane
+  near the digital core. Note the different waveform ordering (rebound at
+  2.17 ns precedes the −3.89 mV trough at 2.87 ns): this is a late ~2 ns ring,
+  not the fast gun-edge trough seen on the connector strikes.
+
+So the two views are consistent: the FDTD ratio ranks how strongly a single
+port excitation reaches the probe, while the SPICE bounce ranks how the
+full-board network rings under the gun waveform. The shield is the strongest
+single-frequency launcher; the MCU ground is the strongest low-impedance plane
+drive but also the best locally shunted.
+
+Regenerate the two new scenarios (board data first, as below):
+
+```bash
+venv/bin/openemc-run examples/realboards/hackrf_one/scenario_usb_shield_esd.json
+venv/bin/openemc-run examples/realboards/hackrf_one/scenario_mcu_gnd_esd.json
+```
+
 ## Regenerate
 
 ```bash
