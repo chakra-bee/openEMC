@@ -572,8 +572,10 @@ class Orchestrator:
             Optional ``(stage, fraction, message)`` callback called from the
             calling thread.
         base_dir:
-            Directory used to resolve a relative board path (defaults to the
-            process working directory).
+            Directory used as the first resolution root for a relative board
+            path (defaults to the process working directory).  If the board is
+            not found there, :meth:`Scenario.resolved_board` falls back to the
+            scenario file's directory, its parent and the repository root.
 
         Raises
         ------

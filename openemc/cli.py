@@ -178,7 +178,7 @@ def main_run(argv: list[str] | None = None) -> int:
             config=OpenEMCConfig(),
             disk_cache=not args.no_cache,
         )
-        result = orchestrator.run(scenario, progress=progress, base_dir=scenario_path.parent)
+        result = orchestrator.run(scenario, progress=progress)
         result.save(outdir)
     except PipelineError as exc:
         print(f"openemc-run: {exc}", file=sys.stderr)

@@ -64,6 +64,15 @@ def _json_default(value: Any) -> Any:
     raise TypeError(f"object of type {type(value).__name__} is not JSON serializable")
 
 
+def _find_repo_root(start: Path) -> Path | None:
+    """Return the nearest ancestor of *start* containing pyproject.toml or .git."""
+
+    for candidate in (start, *start.parents):
+        if (candidate / "pyproject.toml").is_file() or (candidate / ".git").exists():
+            return candidate
+    return None
+
+
 @dataclass(frozen=True)
 class Scenario:
     """One end-to-end simulation request.
@@ -72,8 +81,9 @@ class Scenario:
     ----------
     board:
         Path to an ODB++ archive or extracted directory.  Relative paths are
-        resolved against the process working directory (or an explicit base
-        passed to :meth:`resolved_board`).
+        resolved robustly by :meth:`resolved_board` (working directory, then
+        the scenario file's directory, its parent, and finally the repository
+        root discovered above the scenario file).
     regions:
         Region dictionaries produced by the viewer (``name``, ``kind``,
         ``x``, ``y`` in mm plus optional layer/net/radius/... metadata).
@@ -99,8 +109,15 @@ class Scenario:
     name: str = "scenario"
     notes: str = ""
     version: int = SCENARIO_VERSION
+    #: Directory containing the scenario file, filled in by :meth:`load`.
+    #: Excluded from serialization/equality; ``None`` for in-memory scenarios.
+    parent: Path | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if self.parent is not None:
+            object.__setattr__(
+                self, "parent", Path(self.parent).expanduser().resolve()
+            )
         if self.workflow not in WORKFLOWS:
             raise ValueError(f"workflow must be one of {WORKFLOWS}, got {self.workflow!r}")
         for index, region in enumerate(self.regions):
@@ -111,17 +128,53 @@ class Scenario:
 
     # -- paths -----------------------------------------------------------
     def resolved_board(self, base: str | Path | None = None) -> Path:
-        """Return the board path expanded and resolved against *base*.
+        """Return the board path resolved against the most plausible root.
 
-        ``base`` defaults to the current working directory.  The path is not
-        checked for existence here.
+        Absolute paths (after ``~`` expansion) are returned untouched.  For a
+        relative path the following candidates are tried in order and the
+        first existing one wins:
+
+        1. *base* joined with the path; *base* defaults to the current working
+           directory.
+        2. The scenario file's directory joined with the path.
+        3. The scenario file's directory's parent joined with the path (the
+           common ``<repo>/examples/<board>/scenarios`` + ``odb`` layout).
+        4. The repository root joined with the path, where the repository root
+           is found by walking up from the scenario file until a
+           ``pyproject.toml`` or ``.git`` entry is found.
+
+        When none of the candidates exists the scenario-directory-relative
+        path is returned (or the *base*-relative path when the scenario has no
+        known file location), so the caller's error message still points at
+        the expected location.  Existence is not otherwise enforced here.
         """
 
         path = Path(self.board).expanduser()
         if path.is_absolute():
             return path
-        root = Path(base) if base is not None else Path.cwd()
-        return (root / path).resolve()
+        root = Path(base).expanduser() if base is not None else Path.cwd()
+
+        scenario_dir = self.parent
+        candidates = [root / path]
+        if scenario_dir is not None:
+            candidates.append(scenario_dir / path)
+            candidates.append(scenario_dir.parent / path)
+            repo_root = _find_repo_root(scenario_dir)
+            if repo_root is not None:
+                candidates.append(repo_root / path)
+            fallback = scenario_dir / path
+        else:
+            fallback = root / path
+
+        seen: set[Path] = set()
+        for candidate in candidates:
+            resolved = candidate.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            if resolved.exists():
+                return resolved
+        return fallback.resolve()
 
     # -- serialization ---------------------------------------------------
     def to_dict(self) -> dict[str, Any]:
@@ -190,10 +243,15 @@ class Scenario:
 
     @classmethod
     def load(cls, path: str | Path) -> Scenario:
-        """Load a scenario JSON file."""
+        """Load a scenario JSON file.
+
+        The file's directory is remembered (as :attr:`parent`) so relative
+        board paths can later be resolved robustly by :meth:`resolved_board`.
+        """
 
         source = Path(path).expanduser()
-        return cls.from_json(source.read_text(encoding="utf-8"))
+        scenario = cls.from_json(source.read_text(encoding="utf-8"))
+        return replace(scenario, parent=source.parent)
 
     # -- editing helpers -------------------------------------------------
     def with_updates(self, **changes: Any) -> Scenario:

@@ -81,6 +81,104 @@ def test_scenario_board_path_resolution(tmp_path) -> None:
     assert scenario.resolved_board(tmp_path) == (tmp_path / "odb" / "board.zip").resolve()
 
 
+def _touch_board(path) -> None:
+    """Create a placeholder board (file or extracted directory) at *path*."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"board")
+
+
+def test_resolved_board_prefers_working_directory(tmp_path, monkeypatch) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    scenario_dir = tmp_path / "scenarios" / "x"
+    _touch_board(work / "odb" / "board.zip")
+    _touch_board(scenario_dir / "odb" / "board.zip")
+    scenario = Scenario(board="odb/board.zip", parent=scenario_dir)
+    monkeypatch.chdir(work)
+
+    assert scenario.resolved_board() == (work / "odb" / "board.zip").resolve()
+
+
+def test_resolved_board_falls_back_to_scenario_directory(tmp_path, monkeypatch) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    scenario_dir = tmp_path / "scenarios" / "x"
+    board = scenario_dir / "odb" / "board.zip"
+    _touch_board(board)
+    scenario = Scenario(board="odb/board.zip", parent=scenario_dir)
+    monkeypatch.chdir(empty)
+
+    assert scenario.resolved_board() == board.resolve()
+
+
+def test_resolved_board_falls_back_to_scenario_parent(tmp_path, monkeypatch) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    scenario_dir = tmp_path / "scenarios" / "x"
+    board = tmp_path / "scenarios" / "odb" / "board.zip"
+    _touch_board(board)
+    scenario = Scenario(board="odb/board.zip", parent=scenario_dir)
+    monkeypatch.chdir(empty)
+
+    assert scenario.resolved_board() == board.resolve()
+
+
+def test_resolved_board_falls_back_to_repo_root(tmp_path, monkeypatch) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[project]\nname = 'test'\n", encoding="utf-8")
+    scenario_dir = repo / "examples" / "testboard" / "scenarios"
+    board = repo / "examples" / "testboard" / "odb" / "board.zip"
+    _touch_board(board)
+    scenario = Scenario(
+        board="examples/testboard/odb/board.zip",
+        parent=scenario_dir,
+    )
+    monkeypatch.chdir(empty)
+
+    assert scenario.resolved_board() == board.resolve()
+
+
+def test_resolved_board_falls_back_to_scenario_relative_when_missing(
+    tmp_path, monkeypatch
+) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    scenario_dir = tmp_path / "scenarios" / "x"
+    scenario_dir.mkdir(parents=True)
+    scenario = Scenario(board="odb/missing.zip", parent=scenario_dir)
+    monkeypatch.chdir(empty)
+
+    assert scenario.resolved_board() == (scenario_dir / "odb" / "missing.zip").resolve()
+
+
+def test_resolved_board_keeps_absolute_paths_untouched(tmp_path) -> None:
+    board = tmp_path / "does" / "not" / "exist.zip"
+    scenario = Scenario(board=str(board), parent=tmp_path / "scenarios")
+
+    assert scenario.resolved_board() == board
+
+
+def test_load_remembers_scenario_directory(tmp_path, monkeypatch) -> None:
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    scenario_dir = tmp_path / "scenarios" / "x"
+    board = tmp_path / "scenarios" / "odb" / "board.zip"
+    _touch_board(board)
+    scenario = Scenario(name="loaded", board="odb/board.zip", regions=[{"x": 1.0, "y": 2.0}])
+    path = scenario.save(scenario_dir / "scenario.json")
+
+    loaded = Scenario.load(path)
+    monkeypatch.chdir(empty)
+
+    assert loaded.parent == scenario_dir.resolve()
+    assert loaded == scenario
+    assert loaded.resolved_board() == board.resolve()
+
+
 def test_scenario_edit_helpers() -> None:
     scenario = Scenario(name="base", regions=[{"x": 0.0, "y": 0.0}])
     updated = scenario.with_em(cell_size_mm=2.0).with_board("/tmp/other.zip")

@@ -46,6 +46,43 @@ def test_main_run_with_fake_runner(monkeypatch, capsys, tmp_path, testboard_path
     assert (outdir / "em" / "em_result.npz").is_file()
 
 
+def test_main_run_resolves_board_relative_to_scenario_file(
+    monkeypatch, capsys, tmp_path, testboard_path
+) -> None:
+    import shutil
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    scenario_dir = tmp_path / "scenarios" / "x"
+    board = tmp_path / "scenarios" / "odb" / "testboard.zip"
+    board.parent.mkdir(parents=True)
+    shutil.copyfile(testboard_path, board)
+
+    scenario = Scenario(
+        name="cli-relative",
+        board="odb/testboard.zip",
+        workflow="signaling",
+        regions=[
+            {"name": "INJ1", "kind": "injection", "x": 5.0, "y": -10.0},
+            {"name": "PROBE1", "kind": "probe", "x": 50.0, "y": -40.0},
+        ],
+    )
+    scenario_path = scenario.save(scenario_dir / "scenario.json")
+    monkeypatch.chdir(empty)
+    monkeypatch.setattr(
+        "openemc.em.Runner",
+        lambda **kwargs: FakeRunner(result=make_fake_em_result()),
+    )
+
+    code = main_run(
+        [str(scenario_path), "-o", str(tmp_path / "out"), "--quiet", "--no-cache"]
+    )
+
+    assert code == 0
+    assert "board: odb/testboard.zip" in capsys.readouterr().out
+    assert (tmp_path / "out" / "run_result.json").is_file()
+
+
 def test_main_run_cell_size_override(monkeypatch, tmp_path, testboard_path) -> None:
     runner = FakeRunner(result=make_fake_em_result())
     monkeypatch.setattr("openemc.em.Runner", lambda **kwargs: runner)

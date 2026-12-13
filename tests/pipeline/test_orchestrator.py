@@ -120,6 +120,39 @@ def test_missing_board_fails_at_import_stage(tmp_path, fake_runner) -> None:
     assert excinfo.value.stage == "import"
 
 
+def test_relative_board_resolves_via_scenario_directory(
+    monkeypatch, tmp_path, testboard_path, fake_runner
+) -> None:
+    import shutil
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    scenario_dir = tmp_path / "scenarios" / "x"
+    board = tmp_path / "scenarios" / "odb" / "testboard.zip"
+    board.parent.mkdir(parents=True)
+    shutil.copyfile(testboard_path, board)
+
+    scenario = Scenario(
+        name="relative-board",
+        board="odb/testboard.zip",
+        workflow="signaling",
+        regions=[
+            {"name": "INJ1", "kind": "injection", "x": 5.0, "y": -10.0},
+            {"name": "PROBE1", "kind": "probe", "x": 50.0, "y": -40.0},
+        ],
+    )
+    scenario_path = scenario.save(scenario_dir / "scenario.json")
+    loaded = Scenario.load(scenario_path)
+    monkeypatch.chdir(empty)
+
+    orchestrator = Orchestrator(runner=fake_runner, disk_cache=False)
+    result = orchestrator.run(loaded)
+
+    assert fake_runner.calls == 1
+    assert result.scenario.board == "odb/testboard.zip"
+    assert any(str(board.resolve()) in line for line in result.log)
+
+
 def test_unknown_em_option_is_rejected(testboard_scenario, fake_runner) -> None:
     orchestrator = Orchestrator(runner=fake_runner, disk_cache=False)
     scenario = testboard_scenario.with_em(not_a_real_option=1)
