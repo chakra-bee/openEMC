@@ -4,12 +4,12 @@
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y ngspice kicad build-essential cmake
+sudo apt-get install -y ngspice kicad build-essential cmake python3-venv
 ```
 
 - `ngspice` — transient circuit simulator (verify `ngspice --version`; the
   `Efref` frequency-table element is used in M2 — check the manual page `efref`).
-- `kicad` (9+) — test-board authoring and `kicad-cli pcb export odb++`.
+- `kicad` (9+) — test-board authoring and `kicad-cli pcb export odb`.
 
 ## 2. openEMS (build from source)
 

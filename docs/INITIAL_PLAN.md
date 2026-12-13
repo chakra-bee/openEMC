@@ -56,7 +56,7 @@ ODB++ ──► geometry/stackup builder ──► openEMS (FDTD full-wave, 3D)
 | Question | Decision |
 |---|---|
 | Sample board data | Build a synthetic barebones board first; also use the **official ODB++ v8.1 sample** from odbplusplus.com and openly-licensed real boards (agni-samples repo: HackRF One, Cynthion, Glasgow…) as needed |
-| Board authoring | **KiCad 9+** (`kicad-cli pcb export odb++`) — controlled exporter dialect for tests |
+| Board authoring | **KiCad 9+** (`kicad-cli pcb export odb`) — controlled exporter dialect for tests |
 | 3D viewer | **PyVista desktop app** (VTK picking + pyqtgraph waveform panels in one window) |
 | First end-to-end workflow | **ESD ground bounce** (signaling/EMI comes second) |
 | ESD model | **IEC 61000-4-2** contact discharge (150 pF / 330 Ω, ~0.7–1 ns rise); HBM/CDM later |

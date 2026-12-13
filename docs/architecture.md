@@ -49,7 +49,7 @@ that tool's bindings directly.
 
 ## Data flow of a run
 
-1. `scenario.toml` (declarative) + ODB++ path + optional component values.
+1. `scenario.json` (declarative) + ODB++ path + optional component values.
 2. `pipeline.orchestrator` executes stages, caching stage outputs on disk
    (`.openemc/` project dir): imported board → CSX geometry → EM results →
    SPICE waveforms → analysis artifacts.
