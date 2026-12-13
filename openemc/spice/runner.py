@@ -304,6 +304,12 @@ class SpiceResult:
         alternative = f"v({name})"
         if alternative in self.variables:
             return self.variables[alternative]
+        # Semiconductor branch currents requested as ``@d1[id]`` are written to
+        # the raw file as ``i(@d1[id])``.
+        if name.startswith("@"):
+            current = f"i({name})"
+            if current in self.variables:
+                return self.variables[current]
         # ngspice lower-cases raw vector names; accept any case on input.
         folded = {key.casefold(): key for key in self.variables}
         for candidate in (name, alternative):

@@ -32,6 +32,26 @@ only the scenario and this note, never the board data.
 - `C2` is one solid ground plane (7663 mm², net GND); `C3` is split into
   `VAA` and `VCC` planes.
 
+### USB ESD protection in the design
+
+The ODB++ design data does contain USB ESD protection, and it is on the data
+lines and VBUS:
+
+| Ref | Part (from the component properties) | Connections |
+|---|---|---|
+| **U15** | Vishay **VBUS54CV-HSF-G4-08**, `TVS DIODE 5.5V 22V LLP75-6L` | pin 1 → `Net-(J1-Pad3)` = **D+** (J1-14); pin 3 → `Net-(J1-Pad2)` = **D−** (J1-13); pin 5 → `/mcu/usb/power/VBUS`; pin 2 → `GND`; pins 4, 6 NC |
+| D1, D3, D9 | Murata **LXES15AAA1-100**, `TVS DIODE ESD .05PF 15KV 0402` | GND ↔ `Net-(C64-Pad2)` / `CLKIN` / `CLKOUT` (other signals, not USB) |
+
+U15 is a four-line USB ESD array and sits on the connector side of the 0 Ω
+links R57/R58 (D+/D− to the LPC4320), so the D+ strike node is exactly its
+pin 1. Its datasheet values are `VBR = 7.9 V` typ at 1 mA (min 7.0, max 8.6),
+`VC = 18 V` typ at 11 A and `CD = 1.2 pF`.
+
+The **USB shield is not protected**. The `USB_SHIELD` net contains the J1 shell
+pads (0–11), the P80 2-pin header, and C155/R35 to GND — but **C155 and R35 are
+DNP**. There is no populated 0 Ω, capacitor or TVS from the shield to GND, so a
+shield strike is a genuinely unprotected chassis-net discharge.
+
 ## What is injected, what is observed, and why
 
 | Region | Pick | Layer / net | Role |
@@ -155,12 +175,60 @@ full-board network rings under the gun waveform. The shield is the strongest
 single-frequency launcher; the MCU ground is the strongest low-impedance plane
 drive but also the best locally shunted.
 
+## TVS comparison: what the real part changes
+
+The SPICE overlay can now add a nonlinear TVS clamp at a port
+(`kind: "tvs"`, see `docs/esd_model.md`). The EM extraction is unchanged, so
+the FDTD coupling ratios above are identical; only the ngspice run differs.
+
+The real U15 is modelled from its datasheet as a single line-to-GND avalanche
+clamp: `BV = 7.9 V` (typ at 1 mA), `RS = (18 − 7.9)/11 ≈ 0.92 Ω`, `CD = 1.2 pF`.
+A generic 5 V-class part (`BV = 5.0 V`, `RS = 1.0 Ω`, `CD = 1.2 pF`) is used as
+a lower-clamp **what-if**; the same part is used on the shield, where the real
+board has no TVS at all.
+
+| Strike | TVS | v(inj) peak | v(inj) min | v(inj) >5 V | Probe trough | Probe rebound | TVS I peak |
+|---|---|---|---|---|---|---|---|
+| USB D+ | none | **+6.78 V** @ 0.079 ns | −1.07 V @ 1.88 ns | 0.18 ns | **−1.53 mV** @ 0.42 ns | **+6.86 mV** @ 1.92 ns | — |
+| USB D+ | real U15 (BV 7.9 V, 0.92 Ω, 1.2 pF) | +7.45 V @ 0.089 ns | −0.84 V @ 0.86 ns | 0.23 ns | −1.73 mV @ 0.42 ns | +6.64 mV @ 0.51 ns | 0.075 A |
+| USB D+ | 5 V what-if (BV 5.0 V, 1.0 Ω, 1.2 pF) | +5.59 V @ 0.094 ns | −0.53 V @ 1.87 ns | 0.17 ns | −0.98 mV @ 0.26 ns | +5.42 mV @ 0.74 ns | 0.431 A |
+| USB shield | none | **+11.86 V** @ 0.071 ns | −2.39 V @ 2.05 ns | 0.38 ns | **−8.35 mV** @ 0.43 ns | **+8.78 mV** @ 0.51 ns | — |
+| USB shield | 5 V what-if (BV 5.0 V, 1.0 Ω, 1.2 pF) | +6.09 V @ 0.077 ns | −0.76 V @ 2.12 ns | 0.40 ns | −2.89 mV @ 0.39 ns | +3.33 mV @ 0.33 ns | 0.911 A |
+
+All rows use the same 4 kV / 150 pF / 330 Ω / 150 nH gun and the same probe.
+No run is flagged by the fit-artifact check.
+
+**What 4 kV means at the pad.** The precharge is not the node voltage. The
+short-circuit current is `4000/330 = 12.1 A`; the D+ strike's first current
+peak is **11.71 A at 2.18 ns**, decaying to 10 % at **115.6 ns** (a 10 %-decay
+interval of 113 ns after the peak).
+The board's input impedance at the connector is only ~0.09 Ω at 50 MHz rising
+to ~1.4 Ω at 1 GHz, so the pad sees a **+6.78 V, 0.079 ns inductive kick**
+(>5 V for 0.18 ns), then −1.07 V at 1.88 ns and a few-mV ring. The probe
+sees mV because it is 56 mm away.
+
+**Reading the TVS rows.** The real U15 **does not clamp this strike**: the D+
+pad only reaches ~6.8 V, below U15's 7.9 V typ breakdown (7.0 V min), so the
+positive avalanche never fires. The only branch current (0.075 A) is the
+forward clamp of the −0.84 V negative excursion. The +0.67 V node-peak and
++0.2 mV probe-trough changes are the 1.2 pF off-capacitance resonating with the
+board's input inductance, not conduction. A lower-clamp 5 V part does change
+the result (node peak −18 %, trough −36 %, rebound −21 % on D+), and the shield
+is where protection matters most (node peak −49 %, trough −65 %, rebound
+−62 %) — but the shield row is a what-if, because C155/R35 are DNP. U15's
+steering path to VBUS is not in the 2-port model; on a powered board it would
+clamp near `VBUS + VF ≈ 5.7–6.5 V`, between the U15 and 5 V rows.
+
 Regenerate the two new scenarios (board data first, as below):
 
 ```bash
 venv/bin/openemc-run examples/realboards/hackrf_one/scenario_usb_shield_esd.json
 venv/bin/openemc-run examples/realboards/hackrf_one/scenario_mcu_gnd_esd.json
 ```
+
+The TVS comparison rows are SPICE-only reruns against the same FDTD data
+(`scenario_usb_esd_tvs_u15.json`, `scenario_usb_esd_tvs_5v.json`,
+`scenario_usb_shield_esd_tvs_5v.json`); see `docs/esd_model.md`.
 
 ## Regenerate
 
@@ -185,7 +253,14 @@ the `runs/`/`*_run` conventions.
   board-level ESD study (1.5 mm cells), not a connector-launch S-parameter
   extraction.
 - Components are not geometrically modelled (M1 limitation); the USB
-  connector body, ESD protection and decoupling capacitors enter only through
-  the board copper and the 50 Ω port reference.
+  connector body and decoupling capacitors enter only through the board copper
+  and the 50 Ω port reference. ESD protection is now available as a SPICE
+  overlay (`kind: "tvs"`), not as board geometry.
+- The TVS overlay is a single line-to-reference clamp. It does not model the
+  U15 VBUS steering rail, the internal 190 pF VBUS clamp, or package parasitics
+  beyond `cap_pf`/`esd_r_on`; a probe-side TVS is supported but not used.
+- The "rebound" metric is the global maximum in the pulse window; for the
+  TVS runs the largest peak can be an early ring rather than the ~1.9 ns
+  feature of the bare run.
 - The probe measures `C2`–`C3`; on this board that is GND against `VAA`. A
   probe over the `VCC` half of `C3` would measure the other rail.

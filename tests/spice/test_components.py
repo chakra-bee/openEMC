@@ -101,6 +101,96 @@ def test_parse_components_rejects_invalid_fields() -> None:
         parse_components([{"refdes": "1C", "kind": "cap", "value": "1n", "at": "injection"}])
 
 
+def test_parse_tvs_value_and_extras() -> None:
+    assert parse_component_value("5V", kind="tvs") == pytest.approx(5.0)
+    assert parse_component_value("7.9V", kind="tvs") == pytest.approx(7.9)
+    assert parse_component_value("5.5volt", kind="tvs") == pytest.approx(5.5)
+    with pytest.raises(ValueError, match="not valid for a res"):
+        parse_component_value("5V", kind="res")
+
+    components = parse_components(
+        [
+            {
+                "refdes": "U15",
+                "kind": "tvs",
+                "value": "7.9V",
+                "at": "injection",
+                "cap_pf": 1.2,
+                "esd_r_on": 0.9,
+            },
+            {"refdes": "D2", "kind": "tvs", "value": "5V", "at": "probe"},
+        ]
+    )
+    assert components[0].kind == "tvs"
+    assert components[0].value == pytest.approx(7.9)
+    assert components[0].effective_cap_pf == pytest.approx(1.2)
+    assert components[0].effective_esd_r_on == pytest.approx(0.9)
+    # Documented defaults for a TVS without optional parameters.
+    assert components[1].effective_cap_pf == pytest.approx(1.0)
+    assert components[1].effective_esd_r_on == pytest.approx(1.0)
+    assert components[0].as_metadata()["value_text"] == "7.9V"
+
+
+def test_parse_tvs_rejects_series_and_bad_extras() -> None:
+    with pytest.raises(ValueError, match="must use config 'shunt'"):
+        parse_components(
+            [
+                {
+                    "refdes": "D1",
+                    "kind": "tvs",
+                    "value": "5V",
+                    "at": "injection",
+                    "config": "series",
+                }
+            ]
+        )
+    with pytest.raises(ValueError, match="cap_pf must be positive"):
+        parse_components(
+            [
+                {
+                    "refdes": "D1",
+                    "kind": "tvs",
+                    "value": "5V",
+                    "at": "injection",
+                    "cap_pf": 0,
+                }
+            ]
+        )
+
+
+def test_tvs_overlay_emits_diode_cap_and_model() -> None:
+    components = parse_components(
+        [
+            {
+                "refdes": "U15",
+                "kind": "tvs",
+                "value": "7.9V",
+                "at": "injection",
+                "cap_pf": 1.2,
+                "esd_r_on": 0.9,
+            }
+        ]
+    )
+    overlay = build_overlay(components, inj_node="inj", ref_node="0", probe_node="prb")
+    text = "\n".join(overlay.lines)
+    # Anode at the reference, cathode at the signal node: positive-strike clamp.
+    assert "DU15 0 inj DU15_TVSMOD" in text
+    assert "CDU15 inj 0 1.2e-12" in text
+    assert ".model DU15_TVSMOD D(BV=7.9 IBV=0.001 RS=0.9 CJO=0)" in text
+    assert overlay.save_vectors == ("@du15[id]",)
+
+
+def test_default_deck_is_byte_identical_with_empty_overlay() -> None:
+    freq = np.logspace(5, 9, 101)
+    network, _ = _resistive_divider_network(freq)
+    text, _ = build_board_subcircuit(network, fmax=1e9)
+    default = build_esd_deck(text, gun=Gun(), options=EsdDeckOptions())
+    empty = build_esd_deck(text, gun=Gun(), options=EsdDeckOptions(), components=[])
+    assert default == empty
+    assert ".save" not in default
+    assert "v(inj)" in default
+
+
 def test_overlay_netlist_places_components_at_board_side_nodes() -> None:
     components = parse_components(
         [
@@ -214,3 +304,102 @@ def test_probe_overlay_is_recorded_but_open_circuit_probe_is_ideal() -> None:
         text, gun=Gun(), options=EsdDeckOptions(), components=components
     )
     assert "C9 prb 0 1e-09" in deck
+
+
+@requires_ngspice
+def test_tvs_clamps_esd_injection_and_shunts_current(tmp_path) -> None:
+    """A 5 V TVS clamps a 4 kV gun that would otherwise drive the node to 1.2 kV."""
+
+    freq = np.logspace(5, 9, 101)
+    network, _ = _resistive_divider_network(freq)
+    text, _ = build_board_subcircuit(network, fmax=1e9)
+    gun = Gun(v0_v=4000.0)
+    components = parse_components(
+        [{"refdes": "D1", "kind": "tvs", "value": "5V", "at": "injection"}]
+    )
+
+    bare = Runner().run(
+        build_esd_deck(text, gun=gun, options=EsdDeckOptions()),
+        tmp_path / "bare",
+    )
+    tvs = Runner().run(
+        build_esd_deck(text, gun=gun, options=EsdDeckOptions(), components=components),
+        tmp_path / "tvs",
+    )
+
+    bare_peak = float(np.max(np.abs(bare.voltage("inj"))))
+    tvs_peak = float(np.max(np.abs(tvs.voltage("inj"))))
+    assert bare_peak > 1000.0
+    # BV + I*RS: 5 V + ~12 A * 1 ohm, with margin.
+    assert 5.0 <= tvs_peak < 25.0
+    assert tvs_peak < 0.05 * bare_peak
+
+    # The clamp carries essentially all the gun current at the plateau.
+    tvs_current = tvs.vector("@d1[id]")
+    shunt_peak = float(np.max(np.abs(tvs_current)))
+    assert shunt_peak > 5.0
+    # KCL check on the known 150 ohm divider at t = 100 ns: the extra current
+    # can only flow through the TVS (the 1 pF cap is negligible there).
+    time = tvs.time_s
+    sample = int(np.argmin(np.abs(time - 100e-9)))
+    gun_current = float(tvs.vector("i(vgsense)")[sample])
+    board_current = float(tvs.voltage("inj")[sample]) / 150.0
+    derived_shunt = gun_current - board_current
+    assert derived_shunt == pytest.approx(abs(float(tvs_current[sample])), rel=0.05)
+
+    # The probe is driven by the same clamp and is no longer kilovolt-scale.
+    assert float(np.max(np.abs(tvs.voltage("prb")))) < 0.05 * float(
+        np.max(np.abs(bare.voltage("prb")))
+    )
+
+
+@requires_ngspice
+def test_tvs_off_state_capacitance_loads_the_port(tmp_path) -> None:
+    """Below breakdown the TVS is an open diode plus its shunt capacitance."""
+
+    from openemc.spice.netlist_writer import deck as write_deck
+
+    freq = np.logspace(5, 9, 101)
+    network, _ = _resistive_divider_network(freq)
+    text, _ = build_board_subcircuit(network, fmax=1e9)
+    components = parse_components(
+        [
+            {
+                "refdes": "D1",
+                "kind": "tvs",
+                "value": "5V",
+                "at": "injection",
+                "cap_pf": 10.0,
+            }
+        ]
+    )
+    overlay = build_overlay(components, inj_node="inj", ref_node="0", probe_node="prb")
+
+    def ac_deck(extra_lines):
+        body = [
+            *text.splitlines(),
+            *extra_lines,
+            "Iac 0 inj AC 1",
+            "Xboard inj 0 prb 0 OPENEMC_BOARD",
+            "Rpr prb 0 1e12",
+        ]
+        return write_deck(
+            title="TVS off-state capacitance",
+            body_lines=body,
+            controls=[
+                "set filetype=ascii",
+                "ac dec 20 1e6 1e9",
+                "write ac.vraw v(inj)",
+            ],
+        )
+
+    bare = Runner().run(ac_deck([]), tmp_path / "ac_bare")
+    tvs = Runner().run(ac_deck(overlay.lines), tmp_path / "ac_tvs")
+    # 10 pF at 1 GHz is ~16 ohm, in parallel with the 150 ohm divider: a clear
+    # drop that can only come from the off-state capacitor.  CJO=0 in the model
+    # prevents double counting.
+    assert float(np.abs(tvs.voltage("inj")[-1])) < 0.5 * float(
+        np.abs(bare.voltage("inj")[-1])
+    )
+    assert ".model" in "\n".join(overlay.lines)
+    assert "CJO=0" in "\n".join(overlay.lines)

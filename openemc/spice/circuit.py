@@ -181,8 +181,20 @@ def build_esd_deck(
     )
 
     vectors = [f"v({options.probe_node})", f"v({options.inj_node})"]
+    # Save the board-side overlay nodes too when a series element inserted one
+    # (identity with no overlay, so the default deck is byte-identical).
+    for node in (overlay.inj_board_node, overlay.probe_board_node):
+        candidate = f"v({node})"
+        if candidate not in vectors:
+            vectors.append(candidate)
+    vectors.extend(overlay.save_vectors)
     if options.save_current:
         vectors.append(fragment.current_vector)
+    # `.save` is required for per-timestep semiconductor branch currents
+    # (`@d... [id]`); without it ngspice only records the first sample.  Emit it
+    # only for a TVS overlay, so the no-overlay deck stays byte-identical.
+    if overlay.save_vectors:
+        body.append(".save " + " ".join(vectors))
     controls = [
         "set filetype=ascii",
         "run",

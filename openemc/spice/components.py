@@ -10,6 +10,15 @@ placements for a user-supplied component are **at the injection port** and
 * ``series`` -- inserted in the signal path between the source/measurement and
   the board port (e.g. a series resistor or ferrite on the injection path).
 
+The ``tvs`` kind is a nonlinear ESD clamp.  It is always a shunt from the port's
+signal node to the reference conductor.  Its ``value`` is the reverse
+breakdown/clamp voltage (volts); optional ``cap_pf`` (off-state capacitance in
+picofarads) and ``esd_r_on`` (dynamic on-resistance in ohms) refine the model.
+The clamp is emitted as an ngspice diode (``.model ... D(BV= IBV= RS= CJO=0)``)
+with the cathode at the signal node, so it avalanches when the node rises above
++``BV`` and forward-clamps negative excursions (a single-clamp simplification;
+see :func:`_tvs_lines`).  A separate capacitor carries the off-state parasitics.
+
 Schema (JSON) inside ``Scenario.spice``::
 
     {
@@ -18,20 +27,25 @@ Schema (JSON) inside ``Scenario.spice``::
         {"refdes": "C1", "kind": "cap", "value": "100n",
          "at": "injection", "config": "shunt", "net": "GND"},
         {"refdes": "R1", "kind": "res", "value": "4k7",
-         "at": "injection", "config": "series"}
+         "at": "injection", "config": "series"},
+        {"refdes": "U15", "kind": "tvs", "value": "7.9V",
+         "at": "injection", "config": "shunt", "cap_pf": 1.2,
+         "esd_r_on": 0.9}
       ]
     }
 
 Recognised keys per component: ``refdes`` (required), ``kind`` (``res`` /
-``cap`` / ``ind``), ``value`` (required, SI-prefixed string or a number in
-SI units), ``at`` (``injection`` / ``probe``), ``config`` (``shunt`` /
-``series``, default ``shunt``) and the informational ``net``.  Unknown keys
-are ignored with a warning, matching the pipeline's existing option handling.
+``cap`` / ``ind`` / ``tvs``), ``value`` (required, SI-prefixed string or a
+number in SI units), ``at`` (``injection`` / ``probe``), ``config`` (``shunt``
+/ ``series``, default ``shunt``), the informational ``net``, and the ``tvs``
+extras ``cap_pf`` / ``esd_r_on``.  Unknown keys are ignored with a warning,
+matching the pipeline's existing option handling.
 
 Values accept the usual engineering notation: ``100n``, ``1u``, ``4k7``,
-``47``, ``1n5``, ``2.2uF``, ``330R``, ``4.7kΩ``, ``10mH``.  The parser returns
-SI units (farads, ohms, henries).  A unit suffix that contradicts the declared
-kind raises :class:`ValueError`.
+``47``, ``1n5``, ``2.2uF``, ``330R``, ``4.7kΩ``, ``10mH``, and for a TVS a
+voltage such as ``5V`` or ``7.9V``.  The parser returns SI units (farads,
+ohms, henries, volts).  A unit suffix that contradicts the declared kind
+raises :class:`ValueError`.
 """
 
 from __future__ import annotations
@@ -42,7 +56,7 @@ from dataclasses import dataclass
 from typing import Any
 
 #: Supported component kinds and their SPICE device letters.
-COMPONENT_KINDS: dict[str, str] = {"res": "R", "cap": "C", "ind": "L"}
+COMPONENT_KINDS: dict[str, str] = {"res": "R", "cap": "C", "ind": "L", "tvs": "D"}
 
 #: Accepted aliases for :data:`COMPONENT_KINDS`.
 _KIND_ALIASES = {
@@ -55,7 +69,20 @@ _KIND_ALIASES = {
     "ind": "ind",
     "l": "ind",
     "inductor": "ind",
+    "tvs": "tvs",
+    "tvs_diode": "tvs",
+    "tvsdiode": "tvs",
+    "esd": "tvs",
 }
+
+#: Default TVS off-state capacitance in picofarads (USBLC6-class part).
+DEFAULT_TVS_CAP_PF = 1.0
+
+#: Default TVS dynamic on-resistance in ohms (USBLC6-class part).
+DEFAULT_TVS_RS_OHM = 1.0
+
+#: Default TVS breakdown test current in amperes (the datasheet ``VBR @ 1 mA``).
+DEFAULT_TVS_IBV_A = 1e-3
 
 #: Port locations a component can attach to.
 COMPONENT_LOCATIONS = ("injection", "probe")
@@ -73,7 +100,7 @@ _LOCATION_ALIASES = {
 COMPONENT_CONFIGS = ("shunt", "series")
 
 #: Recognised component keys.
-COMPONENT_KEYS = ("refdes", "kind", "value", "at", "config", "net")
+COMPONENT_KEYS = ("refdes", "kind", "value", "at", "config", "net", "cap_pf", "esd_r_on")
 
 #: SPICE-style magnitude prefixes (case sensitive: ``m`` milli, ``M`` mega).
 _PREFIXES: dict[str, float] = {
@@ -104,6 +131,9 @@ _UNIT_DIMENSIONS: dict[str, str] = {
     "h": "ind",
     "henry": "ind",
     "henries": "ind",
+    "v": "volt",
+    "volt": "volt",
+    "volts": "volt",
 }
 
 _VALUE_RE = re.compile(
@@ -125,11 +155,29 @@ class Component:
     at: str
     config: str
     net: str | None = None
+    cap_pf: float | None = None
+    esd_r_on: float | None = None
+
+    @property
+    def effective_cap_pf(self) -> float | None:
+        """Off-state capacitance in picofarads (TVS only)."""
+
+        if self.kind != "tvs":
+            return None
+        return self.cap_pf if self.cap_pf is not None else DEFAULT_TVS_CAP_PF
+
+    @property
+    def effective_esd_r_on(self) -> float | None:
+        """Dynamic on-resistance in ohms (TVS only)."""
+
+        if self.kind != "tvs":
+            return None
+        return self.esd_r_on if self.esd_r_on is not None else DEFAULT_TVS_RS_OHM
 
     def as_metadata(self) -> dict[str, Any]:
         """Return a JSON-friendly description (value in SI units)."""
 
-        return {
+        metadata: dict[str, Any] = {
             "refdes": self.refdes,
             "kind": self.kind,
             "value": float(self.value),
@@ -138,6 +186,10 @@ class Component:
             "config": self.config,
             "net": self.net,
         }
+        if self.kind == "tvs":
+            metadata["cap_pf"] = float(self.effective_cap_pf)
+            metadata["esd_r_on"] = float(self.effective_esd_r_on)
+        return metadata
 
 
 @dataclass(frozen=True)
@@ -149,6 +201,7 @@ class OverlayDeck:
     probe_board_node: str
     warnings: tuple[str, ...] = ()
     components: tuple[Component, ...] = ()
+    save_vectors: tuple[str, ...] = ()
 
     @property
     def empty(self) -> bool:
@@ -221,10 +274,13 @@ def parse_component_value(text: Any, *, kind: str | None = None) -> float:
     if normalized and normalized not in _UNIT_DIMENSIONS:
         raise ValueError(f"unknown unit {unit!r} in component value {text!r}")
     dimension = _UNIT_DIMENSIONS.get(normalized, "")
-    if kind is not None and dimension and dimension != kind:
-        raise ValueError(
-            f"unit {unit!r} is not valid for a {kind} component (value {text!r})"
-        )
+    if kind is not None and dimension:
+        # A TVS value is a voltage; every other kind uses its own dimension.
+        valid = dimension == ("volt" if kind == "tvs" else kind)
+        if not valid:
+            raise ValueError(
+                f"unit {unit!r} is not valid for a {kind} component (value {text!r})"
+            )
     return float(value)
 
 
@@ -269,6 +325,20 @@ def _normalise_refdes(raw: Any, index: int) -> str:
     return text
 
 
+def _positive_number(raw: Any, index: int, key: str) -> float:
+    """Parse an optional positive plain number (used by the TVS extras)."""
+
+    if isinstance(raw, bool):
+        raise TypeError(f"component {index}: {key} must be a number, got {raw!r}")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"component {index}: {key} must be a number, got {raw!r}") from exc
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"component {index}: {key} must be positive, got {raw!r}")
+    return value
+
+
 def parse_components(
     raw: Any,
     *,
@@ -304,6 +374,25 @@ def parse_components(
         value = parse_component_value(entry["value"], kind=kind)
         at = _normalise_location(entry.get("at"), index)
         config = _normalise_config(entry.get("config"), index)
+        if kind == "tvs" and config != "shunt":
+            raise ValueError(
+                f"component {index} ({refdes}): a tvs must use config 'shunt'; "
+                "a series clamp is not physical"
+            )
+        cap_pf: float | None = None
+        esd_r_on: float | None = None
+        if "cap_pf" in entry:
+            cap_pf = _positive_number(entry["cap_pf"], index, "cap_pf")
+        if "esd_r_on" in entry:
+            esd_r_on = _positive_number(entry["esd_r_on"], index, "esd_r_on")
+        if kind != "tvs":
+            for key in ("cap_pf", "esd_r_on"):
+                if key in entry and warnings is not None:
+                    warnings.append(
+                        f"component {index} ({refdes}): {key} only applies to kind "
+                        "'tvs' and was ignored"
+                    )
+            cap_pf = esd_r_on = None
         if refdes in seen:
             raise ValueError(f"duplicate component refdes {refdes!r}")
         seen.add(refdes)
@@ -317,6 +406,8 @@ def parse_components(
                 at=at,
                 config=config,
                 net=str(net) if net is not None else None,
+                cap_pf=cap_pf,
+                esd_r_on=esd_r_on,
             )
         )
     return components
@@ -339,6 +430,48 @@ def _element_name(component: Component, used: set[str]) -> str:
 def _line(component: Component, name: str, first: str, second: str) -> str:
     value = f"{float(component.value):.15g}"
     return f"{name} {first} {second} {value}"
+
+
+def _tvs_lines(
+    component: Component,
+    name: str,
+    cap_name: str,
+    model_name: str,
+    node: str,
+    ref_node: str,
+) -> list[str]:
+    """Return the diode clamp, off-state capacitor and ``.model`` for a TVS.
+
+    The diode is written ``D<name> ref node model`` (anode at the port
+    reference, cathode at the signal node), so it breaks down when
+    ``v(node) - v(ref)`` exceeds ``BV``.  That is the positive-strike clamp.
+    Negative excursions are clamped by the diode's forward drop (~0.7 V); a
+    full two-sided (back-to-back) clamp is deliberately not modelled here.
+    ``CJO`` is zero because the off-state capacitance is a separate element.
+    """
+
+    bv = float(component.value)
+    current = DEFAULT_TVS_IBV_A
+    rs = float(component.effective_esd_r_on or DEFAULT_TVS_RS_OHM)
+    cap_f = float(component.effective_cap_pf or DEFAULT_TVS_CAP_PF) * 1e-12
+    return [
+        f"{name} {ref_node} {node} {model_name}",
+        f"{cap_name} {node} {ref_node} {cap_f:.15g}",
+        (
+            f".model {model_name} D(BV={bv:.15g} IBV={current:.15g} "
+            f"RS={rs:.15g} CJO=0)"
+        ),
+    ]
+
+
+def _unique_name(base: str, used: set[str]) -> str:
+    candidate = base
+    suffix = 2
+    while candidate in used:
+        candidate = f"{base}_{suffix}"
+        suffix += 1
+    used.add(candidate)
+    return candidate
 
 
 def build_overlay(
@@ -370,6 +503,7 @@ def build_overlay(
     lines: list[str] = []
     warnings: list[str] = []
     used: set[str] = set()
+    save_vectors: list[str] = []
 
     def chain(items: list[Component], label: str) -> str:
         """Emit a series chain and return the board-side node."""
@@ -396,12 +530,20 @@ def build_overlay(
     inj_board = chain(injection_series, "inj") if injection_series else inj_node
     probe_board = chain(probe_series, "prb") if probe_series else probe_node
 
+    def emit_shunt(component: Component, node: str) -> None:
+        name = _element_name(component, used)
+        if component.kind != "tvs":
+            lines.append(_line(component, name, node, ref_node))
+            return
+        cap_name = _unique_name(f"C{name}", used)
+        model_name = _unique_name(f"{name}_TVSMOD", used)
+        lines.extend(_tvs_lines(component, name, cap_name, model_name, node, ref_node))
+        save_vectors.append(f"@{name.lower()}[id]")
+
     for component in injection_shunt:
-        name = _element_name(component, used)
-        lines.append(_line(component, name, inj_board, ref_node))
+        emit_shunt(component, inj_board)
     for component in probe_shunt:
-        name = _element_name(component, used)
-        lines.append(_line(component, name, probe_board, ref_node))
+        emit_shunt(component, probe_board)
 
     if len(injection_series) > 1:
         warnings.append(
@@ -419,6 +561,7 @@ def build_overlay(
         probe_board_node=probe_board,
         warnings=tuple(warnings),
         components=tuple(components),
+        save_vectors=tuple(save_vectors),
     )
 
 
@@ -427,6 +570,9 @@ __all__ = [
     "COMPONENT_KEYS",
     "COMPONENT_KINDS",
     "COMPONENT_LOCATIONS",
+    "DEFAULT_TVS_CAP_PF",
+    "DEFAULT_TVS_IBV_A",
+    "DEFAULT_TVS_RS_OHM",
     "Component",
     "OverlayDeck",
     "build_overlay",
