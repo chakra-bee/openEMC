@@ -171,3 +171,207 @@ venv/bin/openemc-run examples/realboards/hackrf_one/scenario_usb_esd_tvs_u15.jso
 venv/bin/openemc-run examples/realboards/hackrf_one/scenario_usb_esd_tvs_5v.json
 venv/bin/openemc-run examples/realboards/hackrf_one/scenario_usb_shield_esd_tvs_5v.json
 ```
+
+## Disturbance sources beyond contact ESD
+
+A contact ESD event is a single 0.6 µC charge transfer with a nanosecond
+edge.  Mains surges and EFT bursts are **energy-rich**: they deliver
+millicoulombs or repeated microcoulomb pulses over microseconds to
+milliseconds, which is the regime where a decoupling capacitor can move a rail
+by volts rather than millivolts.  The SPICE stage now has all three source
+models:
+
+| Standard | Event | API | Physical model | Time/charge scale |
+|---|---|---|---|---|
+| IEC 61000-4-2 | contact ESD | `Gun` | 150 pF / 330 Ω / 150 nH switch | ns; 0.6 µC |
+| IEC 61000-4-5 | 1.2/50–8/20 surge | `Surge`, `surge_source` | R-L-C combination wave generator (CWG) | µs–ms; mC |
+| IEC 61000-4-4 | EFT/burst | `EftBurst`, `eft_burst_source` | 50 Ω Thevenin PWL pulse train | 5/50 ns pulses; µC per pulse |
+
+All three compose with `build_esd_deck(board_text, source=...)`: the board
+subcircuit, probe and component overlay are unchanged, and the source's own
+current-sense vector is saved.  `source="esd_gun"` remains the default and the
+emitted deck is byte-identical to the pre-surge M2 deck (a regression test
+hashes it).
+
+### IEC 61000-4-5: the combination wave generator
+
+`Surge` is not a prescribed voltage source.  It is the standard's simplified
+R-L-C generator, so the load impedance is part of the discharge:
+
+```
+             Rs1 (shunt)          Rm            Lr
+  node A o---+---/\/\/---+--/\/\/---UUUU---o OUT o--- R3 (shunt) ---o ref
+              |           |                 |
+             Cc          (R2)              (Rs2)
+              |                             |
+             ref                           ref
+  Cc precharged to E at t = 0; OUT is the generator terminal (across R3)
+```
+
+| Element | Value | Role |
+|---|---|---|
+| `Cc` | 5.93 µF | precharged energy storage |
+| `Rs1` | 20.2 Ω | shunt impulse-duration resistor at the storage node |
+| `Rm` | 0.814 Ω | series impedance-matching resistor |
+| `Lr` | 10.9 µH | rise-time shaping inductor |
+| `Rs2` | 26.1 Ω | shunt output resistor (open-circuit voltage is across it) |
+| `E` | 1060.6 V at 1 kV level | calibrated so the open-circuit peak is the test level |
+| `Rext` | 10 Ω (line-ground only) | 2 Ω CWG + 10 Ω = nominal 12 Ω source |
+
+These are the closed-form Carobbi et al. values (*IEEE EMC Magazine* 2(4),
+2013).  The alternative Hesterman set optimises the IEC 60469 10–90 % rise
+time; it gives a 1.47 µs *virtual* front (+22 %), outside the ±20 % envelope
+used by the validation tests here (though still inside the standard's ±30 %
+window), so the Carobbi set is used.  The achieved ngspice waveforms are:
+
+| Metric | IEC 61000-4-5 target | Achieved (ngspice) | Error |
+|---|---|---|---|
+| Open-circuit voltage front `T1 = 1.67 (t90−t30)` | 1.2 µs ±30 % | **1.211 µs** | +0.9 % |
+| Open-circuit voltage time to half `T2` | 50 µs ±20 % | **50.038 µs** | +0.08 % |
+| Short-circuit current front `T1 = 1.25 (t90−t10)` | 8 µs ±20 % | **8.012 µs** | +0.15 % |
+| Short-circuit current time to half `T2` | 20 µs ±20 % | **20.026 µs** | +0.13 % |
+| Effective output impedance `Vp/Ip` | 2 Ω | **2.001 Ω** | +0.05 % |
+| Short-circuit peak at 2 kV | 1000 A | **999.3 A** | −0.07 % |
+| Short-circuit current undershoot | no 61000-4-5 limit; Hesterman target ≤30 % | **33.7 %** | reported |
+
+The 33.7 % reverse-current ring is inherent to the ideal R-L-C network; a
+practical generator uses a unidirectional switch or a different network.  It
+is exposed in the metadata and not hidden.
+
+`level_kv` is the **open-circuit peak** (1 kV default for signal lines, 2 kV
+for power ports); `polarity` may be ±1.  `coupling="line_ground"` inserts the
+standard 10 Ω coupling resistor.  The resistor sits in parallel with `Rs2` at
+the output node, so the load current is the `Rs2/(Rs2+Rext) = 72.3 %` fraction
+of the inductor current.  At 1 kV the measured short-circuit peak is 85.5 A
+and the effective impedance is **11.70 Ω** (nominal 12 Ω).  Its current
+waveshape is slower than 8/20 (≈2.8/29 µs) because the same 2 Ω network is
+loaded by 10 Ω; a genuinely redesigned 12 Ω CWG is deferred (see below).
+
+### IEC 61000-4-4: EFT/burst
+
+`EftBurst` emits a PWL train through an ideal 50 Ω Thevenin source:
+
+| Parameter | Value |
+|---|---|
+| Amplitude | 0.25–4 kV open-circuit (1 kV default) |
+| Pulse | 5 ns 10–90 % rise, 50 ns 50 % width |
+| Repetition | 5 kHz or 100 kHz |
+| Burst | 15 ms standard; default **shortened to 75 pulses** (0.75 ms at 100 kHz) |
+| Burst period | 300 ms (metadata only; one burst is simulated) |
+| Source impedance | 50 Ω |
+| Charge | 1 µC/pulse into a short, 0.5 µC into a matched 50 Ω load |
+
+The trapezoid is generated with a 6.25 ns linear ramp and a 43.75 ns flat top
+so that the *10–90 % rise* is 5 ns and the *50 % width* is 50 ns, matching the
+standard's definitions rather than a literal 5 ns/50 ns rectangle.  Measured
+at 1 kV into 50 Ω: 500 V peak, 5.00 ns rise, 49.93 ns width, 10.000 µs
+spacing, 5/5 pulses detected for a 5-pulse burst, 1.000 µC per pulse into a
+short.
+
+**Deviations.**  The full CDN (33 nF coupling clamp, 50 Ω/decoupling network)
+is not modelled; the ideal Thevenin source is the right abstraction for a
+board-level deck.  Only one shortened burst is simulated, not the 300 ms
+repetition (a 15 ms/100 kHz burst is 1500 pulses; pass `n_pulses` or
+`burst_ms` and a matching `tstop_s` if a full burst is needed).
+
+### Charge scale: why a decap sees volts, not millivolts
+
+| Event | Charge per event | Relative to 0.6 µC ESD |
+|---|---|---|
+| IEC 61000-4-2, 4 kV / 150 pF | 0.6 µC (0.572 µC delivered by 150 ns) | 1× |
+| IEC 61000-4-5, 1 kV / 2 Ω | **8.1 mC** first lobe | ≈ 1.4 × 10⁴ |
+| IEC 61000-4-5, 2 kV / 2 Ω | **16.2 mC** first lobe | ≈ 2.7 × 10⁴ |
+| IEC 61000-4-5, 1 kV / 12 Ω line-ground | **3.25 mC** | ≈ 5.4 × 10³ |
+| IEC 61000-4-4, 1 kV | 1 µC/pulse; 75 µC per 75-pulse burst | 1.7× per pulse; 125× per burst |
+
+The surge charge is millicoulomb-scale, not tens of microcoulombs: the
+standard's 1 kV/2 Ω source is a 500 A, 8/20 µs current pulse, and the R-L-C
+ring delivers about 8 mC before the current reverses.  Even the first-lobe
+figure is ~10⁴× the ESD event.  That is the headroom the maintainer was
+missing.
+
+The rail excursion is the usual capacitor equation.  Neglecting source/rail
+impedance and the fraction of charge that reaches the capacitor:
+
+| Decoupling capacitor | ESD 0.6 µC | Surge 2 kV 16.2 mC | EFT 1 kV, one pulse |
+|---|---|---|---|
+| 100 nF | 6 V | 162 kV | 10 V |
+| 1 µF | 0.6 V | 16.2 kV | 1 V |
+| 10 µF | 60 mV | 1.62 kV | 0.1 V |
+| 100 µF | 6 mV | 162 V | 10 mV |
+
+A 3.3 V rail browns out when the excursion approaches a volt or so.  On a
+10 µF rail that takes roughly 10–30 µC: contact ESD is 20–50× short, a
+single surge is ~1000× over, and an EFT burst accumulates pulse by pulse.
+
+### Measured decap demonstration
+
+The vector-fitted board subcircuit drives the probe from an ideal voltage
+source (the probe port is open, `Zout = 0`), so a shunt capacitor at the probe
+alone cannot move that node.  The demo therefore wraps the fitted board with a
+50 Ω synthetic rail impedance between the fitted probe source and the
+capacitor; this is a test fixture, not a claim about a particular PCB.
+
+With a 10 µF capacitor on that rail:
+
+| Source | Probe excursion | Effective charge | Note |
+|---|---|---|---|
+| IEC 61000-4-5, 2 kV line-line | **64.5 V** at 150.7 µs | 645 µC through the rail | volts-scale |
+| IEC 61000-4-2, 4 kV gun | **52.6 mV** | ≈ 0.53 µC | `Q/C = 60 mV` |
+
+The ratio is ~1200×.  This is the brown-out mechanism in one table: the ESD
+event is a millivolt ripple on the decap, the surge is a volts-scale rail
+excursion.  (The absolute surge value is set by the synthetic 50 Ω rail
+impedance; the order of magnitude, not the exact number, is the point.)
+
+### API
+
+```python
+from openemc.spice import (
+    EsdDeckOptions, build_esd_deck, eft_burst_source, surge_source,
+)
+
+surge = surge_source(level_kv=2.0, coupling="line_line", polarity=+1)
+print(surge.metadata["expected_charge_c"])          # 0.0162 C
+print(surge.metadata["expected_peak_current_a"])    # ≈ 1000 A
+
+deck = build_esd_deck(
+    board_text,
+    source="surge",
+    source_params={"level_kv": 2.0, "coupling": "line_line"},
+    options=EsdDeckOptions(tstop_s=300e-6, tstep_s=5e-9),
+)
+
+deck = build_esd_deck(
+    board_text,
+    source="eft",
+    source_params={"level_kv": 1.0, "rep_rate_khz": 100.0, "n_pulses": 75},
+)
+```
+
+`tstop_s`/`tstep_s` can also be passed directly to `build_esd_deck` to
+override the `.tran` span without rebuilding `EsdDeckOptions`.  When `options`
+is omitted, the surge path defaults to 300 µs/5 ns and the EFT path to the
+burst duration plus 1 µs at 1 ns.
+
+The validation tests are in `tests/spice/test_disturbance_sources.py`
+(`venv/bin/python -m pytest tests/spice/test_disturbance_sources.py -q -s`).
+
+### Deferred
+
+- **Coupling/decoupling networks.**  No 18 µF line-line capacitor, no
+  line-ground 9 µF/10 Ω CDN, and no EFT 33 nF clamp.  The generator terminals
+  are connected directly to the board port.
+- **Ground-referenced surge on a real board.**  Which connector pin is the
+  surge injection port and which is the return path is a scenario/port-mapping
+  question; the board-level scenario wiring is a follow-up wave.
+- **A truly 12 Ω line-ground CWG.**  The current implementation is the
+  standard 2 Ω generator plus the 10 Ω coupling resistor, so its current
+  waveshape is not 8/20.  A redesigned network (smaller `Cc`, larger `Lr`/
+  `Rs2`) would preserve 8/20 at 12 Ω.
+- **Repetitive surge.**  IEC 61000-4-5 is a single event (at most one per
+  minute), not a burst; no repetition is modelled.
+- **Surge-rated protection dynamics.**  The existing TVS overlay works, but a
+  real MOV/GDT's high-current nonlinearity and a bidirectional steering path
+  are not modelled.
+

@@ -11,7 +11,7 @@ Units are SI throughout: seconds, volts, amperes, ohms, farads, henries.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -20,7 +20,7 @@ from .components import Component, build_overlay
 from .netlist_writer import deck as _deck
 from .netlist_writer import fmt
 from .runner import SpiceResult
-from .sources import Gun, double_exponential_current_source
+from .sources import EftBurst, Gun, Surge, double_exponential_current_source
 from .subckt import BOARD_SUBCKT_NAME
 
 #: Default transient stop time for the M2 ESD run, in seconds.
@@ -28,6 +28,15 @@ DEFAULT_TSTOP_S = 150e-9
 
 #: Default transient step for the M2 ESD run, in seconds.
 DEFAULT_TSTEP_S = 20e-12
+
+#: Default transient span for an IEC 61000-4-5 surge run, in seconds.
+DEFAULT_SURGE_TSTOP_S = 300e-6
+
+#: Default transient step for an IEC 61000-4-5 surge run, in seconds.
+DEFAULT_SURGE_TSTEP_S = 5e-9
+
+#: Default transient step for an IEC 61000-4-4 EFT run, in seconds.
+DEFAULT_EFT_TSTEP_S = 1e-9
 
 #: Default high-impedance probe resistor, in ohms.
 DEFAULT_PROBE_RESISTANCE_OHM = 1e12
@@ -138,8 +147,12 @@ def build_esd_deck(
     options: EsdDeckOptions | None = None,
     components: Sequence[Component] | None = None,
     title: str | None = None,
+    source: str = "esd_gun",
+    source_params: Mapping[str, Any] | None = None,
+    tstop_s: float | None = None,
+    tstep_s: float | None = None,
 ) -> str:
-    """Return a complete gun + board + probe + ``.tran`` deck.
+    """Return a complete source + board + probe + ``.tran`` deck.
 
     The board subcircuit must expose ``inj ref prb pref`` (the output of
     :func:`openemc.spice.subckt.build_board_subcircuit`).  The probe is left
@@ -149,14 +162,69 @@ def build_esd_deck(
     *components* is an optional validated overlay (see
     :mod:`openemc.spice.components`).  Shunt elements attach at the board-side
     port node, series elements are inserted between the source/measurement
-    node and the board port.  With no components the emitted deck is byte-for-
-    byte the M2 deck.
+    node and the board port.  With no components and the default source the
+    emitted deck is byte-for-byte the M2 deck.
+
+    *source* selects the disturbance: ``"esd_gun"`` (default),
+    ``"surge"`` (IEC 61000-4-5) or ``"eft"`` (IEC 61000-4-4).  The source's
+    constructor keywords are passed as *source_params*, e.g.
+    ``source="surge", source_params={"level_kv": 2.0}``.  When *options* is
+    omitted the surge/EFT paths choose a source-appropriate transient span;
+    *tstop_s* and *tstep_s* override the final span without mutating *options*.
     """
 
-    options = options or EsdDeckOptions()
-    gun = gun or Gun(v0_v=options.v0_v)
-    fragment = gun.netlist(options.inj_node, options.ref_node)
+    if source not in ("esd_gun", "surge", "eft"):
+        raise ValueError("source must be 'esd_gun', 'surge' or 'eft'")
+    if source != "esd_gun" and gun is not None:
+        raise ValueError("gun= is only valid for source='esd_gun'")
+    options_given = options is not None
+    params = dict(source_params or {})
     board_name = _subcircuit_name(board_subcircuit_text)
+
+    if source == "esd_gun":
+        options = options or EsdDeckOptions()
+        gun = gun or Gun(v0_v=options.v0_v)
+        fragment = gun.netlist(options.inj_node, options.ref_node)
+        source_comment = "* --- gun and measurement ---"
+        header = title or (
+            f"openEMC M2 ESD: {gun.v0_v:.0f} V IEC 61000-4-2 into {board_name}"
+        )
+    elif source == "surge":
+        surge = Surge(**params)
+        if not options_given:
+            options = EsdDeckOptions(
+                tstop_s=DEFAULT_SURGE_TSTOP_S,
+                tstep_s=DEFAULT_SURGE_TSTEP_S,
+            )
+        fragment = surge.netlist(options.inj_node, options.ref_node)
+        source_comment = "* --- IEC 61000-4-5 surge generator and measurement ---"
+        header = title or (
+            f"openEMC IEC 61000-4-5 surge: {surge.level_kv:g} kV "
+            f"{surge.coupling} into {board_name}"
+        )
+    else:
+        burst = EftBurst(**params)
+        if not options_given:
+            options = EsdDeckOptions(
+                tstop_s=burst.burst_duration_s + 1e-6,
+                tstep_s=DEFAULT_EFT_TSTEP_S,
+            )
+        fragment = burst.netlist(options.inj_node, options.ref_node)
+        source_comment = "* --- IEC 61000-4-4 EFT burst and measurement ---"
+        header = title or (
+            f"openEMC IEC 61000-4-4 EFT: {burst.level_kv:g} kV, "
+            f"{burst.rep_rate_khz:g} kHz, {burst.pulse_count} pulses "
+            f"into {board_name}"
+        )
+
+    assert options is not None
+    if tstop_s is not None or tstep_s is not None:
+        options = replace(
+            options,
+            tstop_s=options.tstop_s if tstop_s is None else tstop_s,
+            tstep_s=options.tstep_s if tstep_s is None else tstep_s,
+        )
+
     overlay = build_overlay(
         list(components or ()),
         inj_node=options.inj_node,
@@ -166,7 +234,7 @@ def build_esd_deck(
 
     body: list[str] = [f"* --- board subcircuit ({board_name}) ---"]
     body.extend(_body_lines(board_subcircuit_text))
-    body.append("* --- gun and measurement ---")
+    body.append(source_comment)
     body.extend(_body_lines(fragment.text))
     if overlay.lines:
         body.append("* --- user component overlay ---")
@@ -200,9 +268,46 @@ def build_esd_deck(
         "run",
         f"write {options.raw_filename} " + " ".join(vectors),
     ]
-    header = title or (
-        f"openEMC M2 ESD: {gun.v0_v:.0f} V IEC 61000-4-2 into {board_name}"
+    return _deck(
+        title=header,
+        body_lines=body,
+        analyses=[f".tran {fmt(options.tstep_s)} {fmt(options.tstop_s)} uic"],
+        controls=controls,
+        options=options.options_line(),
     )
+
+
+def build_source_load_deck(
+    fragment: Any,
+    *,
+    options: EsdDeckOptions | None = None,
+    load_resistance_ohm: float = 1e12,
+    title: str | None = None,
+) -> str:
+    """Return a source fragment plus a resistive load for waveform validation.
+
+    ``load_resistance_ohm=0`` is realised as 1 nOhm (an ideal short for
+    ngspice); the source's own current-sense vector records the load current.
+    """
+
+    options = options or EsdDeckOptions()
+    if load_resistance_ohm < 0.0:
+        raise ValueError("load_resistance_ohm must be non-negative")
+    load = 1e-9 if load_resistance_ohm == 0.0 else load_resistance_ohm
+    body = _body_lines(fragment.text)
+    body.append(
+        f"Rload {fragment.injection_node} {fragment.reference_node} {fmt(load)}"
+    )
+    controls = [
+        "set filetype=ascii",
+        "run",
+        (
+            f"write {options.raw_filename} v({fragment.injection_node}) "
+            f"{fragment.current_vector}"
+        ),
+    ]
+    kind = getattr(fragment, "metadata", {}).get("kind", "source")
+    header = title or f"openEMC {kind} source load check"
     return _deck(
         title=header,
         body_lines=body,
@@ -309,13 +414,17 @@ def gun_current_waveform(
 
 
 __all__ = [
+    "DEFAULT_EFT_TSTEP_S",
     "DEFAULT_PROBE_RESISTANCE_OHM",
+    "DEFAULT_SURGE_TSTEP_S",
+    "DEFAULT_SURGE_TSTOP_S",
     "DEFAULT_TSTEP_S",
     "DEFAULT_TSTOP_S",
     "EsdDeckOptions",
     "build_current_source_deck",
     "build_esd_deck",
     "build_short_circuit_deck",
+    "build_source_load_deck",
     "gun_current_waveform",
     "probe_waveform",
 ]
