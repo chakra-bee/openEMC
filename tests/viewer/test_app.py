@@ -117,3 +117,23 @@ def test_failed_pick_is_reported_without_crashing(qapp, testboard_path) -> None:
         assert "ignored" in app.statusBar().currentMessage().casefold()
     finally:
         app.close()
+
+
+def test_gun_voltage_spin_feeds_the_scenario(qapp, testboard_path) -> None:
+    app = ViewerApp(testboard_path)
+    try:
+        app._handle_pick_point(5.0, -10.0)
+        app._handle_pick_point(50.0, -40.0)
+
+        assert app.gun_voltage_spin.minimum() == pytest.approx(0.5)
+        assert app.gun_voltage_spin.maximum() == pytest.approx(16.0)
+        assert app.gun_voltage_spin.singleStep() == pytest.approx(0.5)
+        assert app.gun_voltage_spin.value() == pytest.approx(4.0)
+        assert app.build_scenario_model().spice == {"voltage_kv": 4.0}
+
+        app.gun_voltage_spin.setValue(8.0)
+        scenario = app.build_scenario_model()
+        assert scenario.workflow == "esd_bounce"
+        assert scenario.spice == {"voltage_kv": 8.0}
+    finally:
+        app.close()

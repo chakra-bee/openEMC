@@ -56,6 +56,25 @@ def test_scenario_save_and_load(tmp_path) -> None:
     assert Scenario.load(path) == scenario
 
 
+def test_scenario_component_overlay_roundtrips() -> None:
+    scenario = Scenario(
+        name="overlay",
+        board="examples/testboard/odb/testboard.zip",
+        regions=[{"x": 5.0, "y": -10.0}, {"x": 50.0, "y": -40.0}],
+        spice={
+            "voltage_kv": 4.0,
+            "components": [
+                {"refdes": "C1", "kind": "cap", "value": "100n", "at": "injection", "config": "shunt"},
+                {"refdes": "R1", "kind": "res", "value": "4k7", "at": "injection", "config": "series"},
+            ],
+        },
+    )
+    restored = Scenario.from_json(scenario.to_json())
+    assert restored == scenario
+    assert restored.spice["components"][0]["value"] == "100n"
+    assert restored.spice["components"][1]["config"] == "series"
+
+
 def test_scenario_accepts_viewer_payload() -> None:
     payload = {
         "board": "examples/testboard/odb/testboard.zip",

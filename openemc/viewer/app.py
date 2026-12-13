@@ -320,7 +320,7 @@ class ViewerApp(QtWidgets.QMainWindow):
         self.run_button = QtWidgets.QPushButton("Run simulation", page)
         self.run_button.setToolTip(
             "Run the full ESD ground-bounce chain: openEMS FDTD (both "
-            "excitation directions), board vector fit, and an ngspice 4 kV "
+            "excitation directions), board vector fit, and an ngspice "
             "IEC 61000-4-2 transient."
         )
         buttons.addWidget(self.undo_button)
@@ -328,6 +328,23 @@ class ViewerApp(QtWidgets.QMainWindow):
         buttons.addStretch(1)
         buttons.addWidget(self.run_button)
         layout.addLayout(buttons)
+
+        gun_row = QtWidgets.QHBoxLayout()
+        gun_label = QtWidgets.QLabel("Gun voltage", page)
+        self.gun_voltage_spin = QtWidgets.QDoubleSpinBox(page)
+        self.gun_voltage_spin.setRange(0.5, 16.0)
+        self.gun_voltage_spin.setSingleStep(0.5)
+        self.gun_voltage_spin.setDecimals(1)
+        self.gun_voltage_spin.setSuffix(" kV")
+        self.gun_voltage_spin.setValue(DEFAULT_GUN_VOLTAGE_KV)
+        self.gun_voltage_spin.setToolTip(
+            "IEC 61000-4-2 contact-discharge precharge used by the SPICE gun "
+            "(the board model and FDTD run are voltage-independent)."
+        )
+        gun_row.addWidget(gun_label)
+        gun_row.addWidget(self.gun_voltage_spin)
+        gun_row.addStretch(1)
+        layout.addLayout(gun_row)
 
         self.region_hint = QtWidgets.QLabel(
             "Pick an injection region and a probe region to enable the run button.",
@@ -589,7 +606,8 @@ class ViewerApp(QtWidgets.QMainWindow):
         """Return the current state as a :class:`openemc.pipeline.Scenario`.
 
         The viewer always requests the ``esd_bounce`` workflow and seeds the
-        SPICE stage with the default 4 kV IEC 61000-4-2 gun.
+        SPICE stage with the gun voltage selected in the spin box (default
+        4 kV IEC 61000-4-2).  Component overlays are CLI/JSON-only for now.
         """
 
         from openemc.pipeline.scenario import Scenario
@@ -598,7 +616,7 @@ class ViewerApp(QtWidgets.QMainWindow):
         board_name = self.board.name if self.board is not None else Path(data["board"] or "").stem
         data["name"] = f"{board_name or 'board'}-esd"
         data["workflow"] = "esd_bounce"
-        data["spice"] = {"voltage_kv": DEFAULT_GUN_VOLTAGE_KV}
+        data["spice"] = {"voltage_kv": float(self.gun_voltage_spin.value())}
         return Scenario.from_dict(data)
 
     def run_simulation(self) -> dict[str, Any]:

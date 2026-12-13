@@ -83,18 +83,48 @@ scikit-rf was evaluated and also works in ngspice, but its Z21 low-frequency
 extrapolation is poor because it weights absolute S error while the probe
 port is nearly open (``S22 ~ 1``); the direct Z fit is better conditioned.
 
-Data-quality caveat for M2
---------------------------
+Data-quality caveat and weighted fitting (M3)
+---------------------------------------------
 The testboard's FDTD ``Z21`` between ~50 and ~300 MHz is visibly noisy
 (the real part changes sign on a 25 MHz grid) because the transfer impedance
-is tiny compared with the port impedances.  The fitted model is therefore the
-board representation used by SPICE; its reconstruction error is reported in
-the metadata (for the M2 testboard: Z21 median ~1.3 %, normalized absolute
-error ~2.4 %).  A NumPy convolution using the **raw** FDTD ``Z21`` with linear
-interpolation can differ from SPICE by tens of percent at the sub-100 ps
-initial spike.  That is a limitation of the FDTD low-frequency data, not of
-the ngspice realisation; a denser/longer FDTD run or a separately measured
-DC point would improve it.
+is tiny compared with the port impedances.  A plain least-squares vector fit
+chases that oscillation and places spurious low-frequency poles; in the
+ngspice transient they show up as late bumps that are not present in the raw
+FDTD waveform (the moat/isolation controls: the fitted waveform reaches
+-0.055 V at 8.6 ns even though its physical first pulse is only -0.017 V).
+
+M3 **can down-weight low-frequency / low-magnitude samples** before fitting
+(``weighted=True``, opt-in; off by default so the M2 board model and its
+established pulse/tail behaviour are unchanged).  For each response ``H`` the
+reliability weight is
+
+.. code-block:: none
+
+    w(f) = clip((|H(f)| / max|H|)**exponent, floor, 1)
+
+with ``exponent`` and ``floor`` configurable (:data:`DEFAULT_WEIGHT_EXPONENT`,
+:data:`DEFAULT_WEIGHT_FLOOR`).  A sample is kept with *density* proportional
+to ``w`` (deterministic stratified selection), which is equivalent to a
+weighted least-squares fit with integer weights: full-weight samples are all
+kept, low-weight (noise-dominated) samples are thinned instead of dropped
+abruptly.  On high-coupling boards the low-frequency transfer is large, the
+weights are ~1 and the fit is unchanged; on low-coupling boards the tiny,
+noise-dominated near-DC samples no longer manufacture poles.  The trade-off
+is that the weighted low-frequency estimate no longer averages the noise, so
+the first-pulse amplitude and the slow tail can move by ~10-20 %; that is why
+weighting is **opt-in**.  The pipeline uses the unweighted model and reports
+the first-pulse (artifact-excluded) bounce from
+:mod:`openemc.spice.artifact` as the headline metric.
+
+``Z11`` is only fitted with weights when ``weight_z11`` is enabled (default)
+because its magnitude is usually dominated by the real, smooth input
+impedance; ``Z21`` is the response that benefits most from weighting.  The
+synthetic low-frequency points below the measured band still enforce the
+physical ``Z21(0) = 0`` limit; the tolerance for reporting a bad DC
+extrapolation is configurable (``dc_floor_ratio``).  Fitted poles are checked
+for stability/marginality and ``Z11`` is checked for a negative real part
+(passivity); deviations are
+nudged/rescaled where safe and recorded under ``passivity`` in the metadata.
 """
 
 from __future__ import annotations
@@ -102,7 +132,7 @@ from __future__ import annotations
 import json
 import warnings as _warnings
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -131,8 +161,20 @@ DEFAULT_FIT_MAX_ORDER = 40
 #: Synthetic low-frequency samples inserted below the FDTD band, in hertz.
 DEFAULT_LOW_FREQ_POINTS_HZ = (1.0e5, 1.0e6, 1.0e7)
 
+#: Default exponent of the sample-reliability weight ``(|H| / max|H|)**exponent``.
+DEFAULT_WEIGHT_EXPONENT = 1.0
+
+#: Default lower bound of the sample-reliability weight (never fully discard).
+DEFAULT_WEIGHT_FLOOR = 0.05
+
+#: Default relative floor for the ``Z21(0)`` extrapolation warning.
+DEFAULT_DC_FLOOR_RATIO = 0.02
+
 #: Poles faster than this multiple of the fit bandwidth are folded into the constant.
 _POLE_PRUNING_FACTOR = 50.0
+
+#: Relative pole real-part tolerance below which a pole is treated as marginal.
+_MARGINAL_POLE_TOLERANCE = 1e-6
 
 
 class BoardModelError(RuntimeError):
@@ -550,6 +592,169 @@ def _relative_stats(
     )
 
 
+def _density_weights(
+    response: np.ndarray,
+    *,
+    exponent: float,
+    floor: float,
+) -> np.ndarray:
+    """Return per-sample reliability weights in ``[floor, 1]``.
+
+    ``w = clip((|H| / max|H|)**exponent, floor, 1)``.  ``floor`` keeps a small
+    statistical weight so a noisy near-DC sample is thinned, not discarded
+    entirely, and ``exponent`` controls how aggressively small magnitudes are
+    suppressed.
+    """
+
+    if exponent <= 0.0:
+        raise BoardModelError("weight_exponent must be positive")
+    if not 0.0 < floor <= 1.0:
+        raise BoardModelError("weight_floor must be in (0, 1]")
+    magnitude = np.abs(np.asarray(response, dtype=complex))
+    scale = float(np.max(magnitude)) if magnitude.size else 0.0
+    if not np.isfinite(scale) or scale <= 0.0:
+        return np.ones(magnitude.shape, dtype=float)
+    return np.clip((magnitude / scale) ** float(exponent), float(floor), 1.0)
+
+
+def _density_mask(weights: np.ndarray) -> np.ndarray:
+    """Select samples with density proportional to *weights*.
+
+    The deterministic stratified pass keeps every unit of accumulated weight:
+    a full-weight sample is always kept, while a sample at the floor is kept
+    roughly ``floor`` of the time.  This realises a weighted least-squares
+    objective with integer sample multiplicities without duplicating
+    frequencies (which would break the fitter's error-band diagnostics).
+    """
+
+    count = int(weights.size)
+    if count == 0:
+        return np.zeros(0, dtype=bool)
+    keep = np.zeros(count, dtype=bool)
+    accumulated = 0.0
+    for index, weight in enumerate(weights):
+        accumulated += float(weight)
+        if accumulated >= 1.0:
+            keep[index] = True
+            accumulated -= 1.0
+    keep[-1] = True  # always anchor the top of the band
+    if int(np.count_nonzero(keep)) < 4:
+        # Never thin below the four points the fit requires.
+        keep[:] = True
+    return keep
+
+
+def _stabilize_poles(
+    poles: np.ndarray,
+    *,
+    fmax_hz: float,
+    name: str,
+) -> tuple[np.ndarray, list[str]]:
+    """Nudge exactly-marginal poles into the open left half-plane.
+
+    A fit can return a complex pair with a real part that is numerically zero
+    (the ngspice realisation cannot represent an undamped pair).  Substantially
+    unstable poles still raise; only ``|Re p| < tolerance`` is repaired.
+    """
+
+    messages: list[str] = []
+    if poles.size == 0:
+        return poles, messages
+    tolerance = _MARGINAL_POLE_TOLERANCE * 2.0 * np.pi * max(float(fmax_hz), 1.0)
+    adjusted = np.asarray(poles, dtype=complex).copy()
+    for index, pole in enumerate(adjusted):
+        real = float(np.real(pole))
+        if real > tolerance:
+            raise BoardModelError(
+                f"vector fit for {name} is unstable (max pole real part {real:.3e} rad/s); "
+                "the board data may violate passivity"
+            )
+        if real > -tolerance:
+            limit = -tolerance if tolerance > 0.0 else -1.0
+            adjusted[index] = complex(limit, float(np.imag(pole)))
+            messages.append(
+                f"{name}: marginal pole {real:.3e}{np.imag(pole):+.3e}j nudged to "
+                f"{limit:.3e} rad/s"
+            )
+    return adjusted, messages
+
+
+def _passivity_report(
+    model: RationalModel,
+    *,
+    fmin_hz: float,
+    fmax_hz: float,
+    frequency_points: int = 240,
+) -> dict[str, Any]:
+    """Check ``Re Z11(jw) >= 0`` over a dense frequency sweep.
+
+    This is the positive-real (passivity) condition for the one-port input
+    impedance.  The full 2-port passivity condition also needs ``Z22``, which
+    is not part of the open-circuit probe model, but a negative ``Re Z11`` is
+    already a clear physical violation.  The tolerance is scaled by the
+    impedance *inside the fitted band* so a large low-frequency reactance does
+    not mask a small negative resistance.
+    """
+
+    upper = max(float(fmax_hz), 1.0)
+    grid = np.logspace(0.0, np.log10(upper), int(frequency_points))
+    values = model.evaluate(grid)
+    real = np.real(values)
+    minimum = float(np.min(real)) if real.size else 0.0
+    band = (grid >= max(float(fmin_hz), 1.0)) & (grid <= upper)
+    band_scale = float(np.max(np.abs(values[band]))) if np.any(band) else 0.0
+    tolerance = max(1e-9, 1e-6 * band_scale)
+    negative = np.where(real < -tolerance)[0]
+
+    # Cross-check with scikit-rf's own passivity test on the equivalent 1-port
+    # S-parameter network (Z11 -> S with a 50 ohm reference).
+    skrf_passive: bool | None = None
+    try:
+        z0 = 50.0
+        s_values = (values - z0) / (values + z0)
+        network = skrf.Network(
+            frequency=skrf.Frequency.from_f(grid, unit="hz"),
+            s=s_values[:, None, None],
+            z0=z0,
+        )
+        skrf_passive = bool(network.is_passive(tol=1e-6))
+    except Exception:  # noqa: BLE001 - diagnostics must not fail the fit
+        skrf_passive = None
+
+    return {
+        "parameter": "Z11",
+        "passive": bool(negative.size == 0),
+        "skrf_is_passive": skrf_passive,
+        "min_re_ohm": minimum,
+        "tolerance_ohm": tolerance,
+        "negative_samples": int(negative.size),
+        "sweep_hz": [1.0, upper],
+    }
+
+
+def _low_frequency_report(
+    model: RationalModel,
+    *,
+    fmin_hz: float,
+    fmax_hz: float,
+    dc_floor_ratio: float,
+) -> dict[str, Any]:
+    """Describe the sub-band extrapolation against the physical DC limit."""
+
+    lower = max(float(fmin_hz), 1.0)
+    grid = np.logspace(0.0, np.log10(lower), 24)
+    values = model.evaluate(grid)
+    magnitude = np.abs(values)
+    band = np.logspace(np.log10(lower), np.log10(max(float(fmax_hz), lower)), 64)
+    band_max = float(np.max(np.abs(model.evaluate(band))))
+    return {
+        "dc_value": [float(np.real(values[0])), float(np.imag(values[0]))],
+        "max_magnitude": float(np.max(magnitude)) if magnitude.size else 0.0,
+        "band_max_magnitude": band_max,
+        "dc_floor_ratio": float(dc_floor_ratio),
+    }
+
+
 def _fit_one_port(
     response: np.ndarray,
     freq: np.ndarray,
@@ -559,17 +764,33 @@ def _fit_one_port(
     low_freq_points_hz: Sequence[float],
     target_error: float,
     max_order: int,
+    weighted: bool = False,
+    weight_exponent: float = DEFAULT_WEIGHT_EXPONENT,
+    weight_floor: float = DEFAULT_WEIGHT_FLOOR,
 ) -> RationalModel:
-    """Fit one complex frequency response with VectorFitting."""
+    """Fit one complex frequency response with VectorFitting.
 
-    extras = sorted(float(value) for value in low_freq_points_hz if 0.0 < value < freq[0])
-    fit_freq = np.concatenate([np.asarray(extras, dtype=float), freq])
+    When *weighted* is set the measured samples are reliability-weighted (see
+    the module docstring) before the fit; the synthetic DC-bridge points and
+    the reported error statistics still use the full measured band.
+    """
+
+    weights: np.ndarray | None = None
+    mask = np.ones(freq.size, dtype=bool)
+    if weighted:
+        weights = _density_weights(response, exponent=weight_exponent, floor=weight_floor)
+        mask = _density_mask(weights)
+    fit_grid = np.asarray(freq[mask], dtype=float)
+    fit_response = np.asarray(response[mask], dtype=complex)
+
+    extras = sorted(float(value) for value in low_freq_points_hz if 0.0 < value < fit_grid[0])
+    fit_freq = np.concatenate([np.asarray(extras, dtype=float), fit_grid])
     fit_values = np.zeros(fit_freq.size, dtype=complex)
     for index, extra in enumerate(extras):
-        fraction = extra / freq[0]
-        # Linear bridge from the physical DC value to the lowest measured point.
-        fit_values[index] = (1.0 - fraction) * dc_value + fraction * response[0]
-    fit_values[len(extras) :] = response
+        fraction = extra / fit_grid[0]
+        # Linear bridge from the physical DC value to the lowest fitted point.
+        fit_values[index] = (1.0 - fraction) * dc_value + fraction * fit_response[0]
+    fit_values[len(extras) :] = fit_response
 
     network = skrf.Network(
         frequency=skrf.Frequency.from_f(fit_freq, unit="hz"),
@@ -592,12 +813,10 @@ def _fit_one_port(
     residues = np.asarray(fitter.residues[0, :], dtype=complex).copy()
     constant = float(np.real(fitter.constant_coeff[0]))
     proportional = float(np.real(fitter.proportional_coeff[0]))
-    if np.any(np.real(poles) > 0.0):
-        worst = float(np.max(np.real(poles)))
-        raise BoardModelError(
-            f"vector fit for {name} is unstable (max pole real part {worst:.3e} rad/s); "
-            "the board data may violate passivity"
-        )
+    poles, stabilize_messages = _stabilize_poles(
+        poles, fmax_hz=float(freq[-1]), name=name
+    )
+    messages = tuple(messages) + tuple(stabilize_messages)
 
     poles, residues, constant, pruned = _prune_fast_poles(
         poles, residues, constant, fmax_hz=float(freq[-1])
@@ -613,6 +832,20 @@ def _fit_one_port(
     )
     model_values = model.evaluate(freq)
     median, p90, maximum, normalized = _relative_stats(model_values, response)
+    if weights is not None:
+        # Report the fit quality achieved *under the weighting* as well; the
+        # plain statistics above intentionally include the down-weighted
+        # noisy samples, where a weighted fit is allowed to deviate.
+        weighted_median, weighted_p90, _, _ = _relative_stats(
+            model_values[mask], response[mask]
+        )
+        messages = messages + (
+            (
+                f"{name}: weighted fit used {int(np.count_nonzero(mask))}/{freq.size} "
+                f"samples (exponent {weight_exponent:g}, floor {weight_floor:g}); "
+                f"weighted median error {weighted_median:.2%}, p90 {weighted_p90:.2%}"
+            ),
+        )
     rms = float(np.sqrt(np.mean(np.abs(model_values - response) ** 2)))
     return RationalModel(
         name=model.name,
@@ -626,7 +859,7 @@ def _fit_one_port(
         relative_error_max=maximum,
         normalized_abs_error=normalized,
         pruned_poles=model.pruned_poles,
-        fit_warnings=model.fit_warnings,
+        fit_warnings=messages,
     )
 
 
@@ -640,6 +873,11 @@ def fit_z_models(
     z21_dc_ohm: float = 0.0,
     target_error: float = DEFAULT_FIT_TARGET_ERROR,
     max_order: int = DEFAULT_FIT_MAX_ORDER,
+    weighted: bool = False,
+    weight_z11: bool = True,
+    weight_exponent: float = DEFAULT_WEIGHT_EXPONENT,
+    weight_floor: float = DEFAULT_WEIGHT_FLOOR,
+    dc_floor_ratio: float = DEFAULT_DC_FLOOR_RATIO,
 ) -> tuple[RationalModel, RationalModel, dict[str, Any]]:
     """Fit ``Z11`` and ``Z21`` of an open-circuit 2-port board.
 
@@ -651,7 +889,7 @@ def fit_z_models(
         Fit band in hertz.  ``None`` uses the network's full band.
     low_freq_points_hz:
         Synthetic samples inserted below the lowest measured frequency to
-        constrain the DC extrapolation (herts).  Entries above the lowest
+        constrain the DC extrapolation (hertz).  Entries above the lowest
         measured frequency are ignored.
     z11_dc_ohm:
         Physical DC input resistance; ``None`` extrapolates the measured
@@ -661,6 +899,15 @@ def fit_z_models(
         continuous ground plane / capacitive probe with no DC transfer.
     target_error, max_order:
         Vector-fitting accuracy/order knobs.
+    weighted, weight_z11:
+        Enable reliability-weighted fitting (see the module docstring) for
+        ``Z21`` (always when *weighted*) and optionally for ``Z11``.
+    weight_exponent, weight_floor:
+        Shape of the reliability weight ``clip((|Z|/max|Z|)**exponent,
+        floor, 1)``.  A larger exponent or smaller floor thins noisy
+        low-magnitude samples more aggressively.
+    dc_floor_ratio:
+        Relative floor for the ``Z21(0) == 0`` extrapolation warning.
 
     Returns
     -------
@@ -678,6 +925,8 @@ def fit_z_models(
         raise BoardModelError("fit_z_models expects an skrf.Network")
     if network.nports != 2:
         raise BoardModelError("fit_z_models needs a 2-port network")
+    if not 0.0 < float(dc_floor_ratio) <= 1.0:
+        raise BoardModelError("dc_floor_ratio must be in (0, 1]")
     freq, s = _select_band(network, fmax_hz=fmax_hz, fmin_hz=fmin_hz)
     z0_vector = np.real(np.asarray(network.z0[0])).astype(float).reshape(-1)
     if z0_vector.size == 1:
@@ -711,6 +960,9 @@ def fit_z_models(
         low_freq_points_hz=low_freq_points_hz,
         target_error=target_error,
         max_order=max_order,
+        weighted=bool(weighted and weight_z11),
+        weight_exponent=weight_exponent,
+        weight_floor=weight_floor,
     )
     model21 = _fit_one_port(
         z21,
@@ -720,7 +972,52 @@ def fit_z_models(
         low_freq_points_hz=low_freq_points_hz,
         target_error=target_error,
         max_order=max_order,
+        weighted=bool(weighted),
+        weight_exponent=weight_exponent,
+        weight_floor=weight_floor,
     )
+
+    # Passivity: a negative real part of the input impedance is unphysical.
+    # Add the smallest non-negative offset that removes it and record the
+    # change; this is a conservative, energy-dissipating correction.
+    passivity11 = _passivity_report(
+        model11, fmin_hz=float(freq[0]), fmax_hz=float(freq[-1])
+    )
+    if not passivity11["passive"]:
+        correction = max(0.0, -float(passivity11["min_re_ohm"]))
+        if correction > 0.0:
+            model11 = replace(model11, constant=model11.constant + correction)
+            passivity11 = _passivity_report(
+                model11, fmin_hz=float(freq[0]), fmax_hz=float(freq[-1])
+            )
+            passivity11["rescaled_by_ohm"] = correction
+            warnings.append(
+                f"Z11 was non-passive (min Re "
+                f"{passivity11['min_re_ohm'] - correction:.3e} ohm); "
+                f"rescaled by +{correction:.3e} ohm"
+            )
+    # Z21 is a transfer impedance, so Re(Z21) may legitimately change sign;
+    # the positive-real test does not apply and is recorded as not checked.
+    passivity21: dict[str, Any] = {
+        "parameter": "Z21",
+        "checked": False,
+        "note": "transfer impedance: Re(Z21) may change sign",
+    }
+
+    low_frequency = {
+        "z11": _low_frequency_report(
+            model11,
+            fmin_hz=float(freq[0]),
+            fmax_hz=float(freq[-1]),
+            dc_floor_ratio=dc_floor_ratio,
+        ),
+        "z21": _low_frequency_report(
+            model21,
+            fmin_hz=float(freq[0]),
+            fmax_hz=float(freq[-1]),
+            dc_floor_ratio=dc_floor_ratio,
+        ),
+    }
 
     for model in (model11, model21):
         if model.relative_error_median > 0.05:
@@ -736,10 +1033,15 @@ def fit_z_models(
     # points; record what it actually does at DC for provenance.
     dc_model11 = complex(model11.evaluate(np.array([0.0]))[0])
     dc_model21 = complex(model21.evaluate(np.array([0.0]))[0])
-    if abs(dc_model21) > max(0.05, 0.02 * float(np.max(np.abs(z21)))):
+    dc_limit = max(
+        float(dc_floor_ratio) * float(np.max(np.abs(z21))),
+        1e-6 * max(1.0, float(np.max(np.abs(z21)))),
+    )
+    if abs(dc_model21) > dc_limit:
         warnings.append(
             f"Z21 extrapolates to {abs(dc_model21):.3e} ohm at DC; "
-            "the physical target is 0 for a continuous plane/capacitive probe"
+            f"the physical target is 0 (floor {dc_limit:.3e} ohm for a "
+            "continuous plane/capacitive probe)"
         )
 
     metadata: dict[str, Any] = {
@@ -761,6 +1063,14 @@ def fit_z_models(
             "z11_ohm": [float(np.real(dc_model11)), float(np.imag(dc_model11))],
             "z21_ohm": [float(np.real(dc_model21)), float(np.imag(dc_model21))],
         },
+        "weighting": {
+            "enabled": bool(weighted),
+            "z11": bool(weighted and weight_z11),
+            "exponent": float(weight_exponent),
+            "floor": float(weight_floor),
+        },
+        "low_frequency": low_frequency,
+        "passivity": {"z11": passivity11, "z21": passivity21},
         "z11": model11.as_metadata(),
         "z21": model21.as_metadata(),
         "warnings": warnings,
@@ -923,6 +1233,11 @@ def build_board_subcircuit(
     z11_dc_ohm: float | None = None,
     z21_dc_ohm: float = 0.0,
     low_freq_points_hz: Sequence[float] = DEFAULT_LOW_FREQ_POINTS_HZ,
+    weighted: bool = False,
+    weight_z11: bool = True,
+    weight_exponent: float = DEFAULT_WEIGHT_EXPONENT,
+    weight_floor: float = DEFAULT_WEIGHT_FLOOR,
+    dc_floor_ratio: float = DEFAULT_DC_FLOOR_RATIO,
 ) -> tuple[str, dict[str, Any]]:
     """Convert frequency-domain board data into an ngspice subcircuit.
 
@@ -950,14 +1265,18 @@ def build_board_subcircuit(
         Physical DC limits; see :func:`fit_z_models`.
     low_freq_points_hz:
         Synthetic low-frequency samples used to constrain DC extrapolation.
+    weighted, weight_z11, weight_exponent, weight_floor:
+        Reliability-weighted fitting controls; see :func:`fit_z_models`.
+    dc_floor_ratio:
+        Relative floor for the ``Z21(0) == 0`` extrapolation warning.
 
     Returns
     -------
     (subcircuit_text, metadata)
-        Metadata contains fit errors, pole counts, DC assumptions, warnings
-        and (when applicable) the written file paths.  The fitted
-        :class:`RationalModel` objects are also returned under
-        ``"z11_model"`` / ``"z21_model"`` for downstream validation code.
+        Metadata contains fit errors, pole counts, DC assumptions, weighting,
+        passivity checks, warnings and (when applicable) the written file
+        paths.  The fitted :class:`RationalModel` objects are also returned
+        under ``"z11_model"`` / ``"z21_model"`` for downstream validation code.
     """
 
     mode = strategy.strip().lower()
@@ -983,6 +1302,11 @@ def build_board_subcircuit(
         z21_dc_ohm=z21_dc_ohm,
         target_error=target_error,
         max_order=max_order,
+        weighted=weighted,
+        weight_z11=weight_z11,
+        weight_exponent=weight_exponent,
+        weight_floor=weight_floor,
+        dc_floor_ratio=dc_floor_ratio,
     )
     header = (
         f"openEMC board subcircuit {name}\n"
@@ -1017,11 +1341,14 @@ def build_board_subcircuit(
 __all__ = [
     "BOARD_PINS",
     "BOARD_SUBCKT_NAME",
+    "DEFAULT_DC_FLOOR_RATIO",
     "DEFAULT_FIT_MAX_ORDER",
     "DEFAULT_FIT_TARGET_ERROR",
     "DEFAULT_LOW_FREQ_POINTS_HZ",
     "DEFAULT_REFERENCE_OHM",
     "DEFAULT_STATE_CAPACITANCE_F",
+    "DEFAULT_WEIGHT_EXPONENT",
+    "DEFAULT_WEIGHT_FLOOR",
     "BoardModelError",
     "EfrefUnsupportedError",
     "RationalModel",

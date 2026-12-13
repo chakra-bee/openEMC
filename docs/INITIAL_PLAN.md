@@ -90,6 +90,15 @@ ODB++ ──► geometry/stackup builder ──► openEMS (FDTD full-wave, 3D)
 - Combine extracted board model with circuit detail.
 - **Exit criteria**: scenario where decoupling changes the observed bounce.
 
+*Status (Dec 2026).* Landed: `Scenario.spice.components` overlay (shunt/series
+R/C/L at the injection or probe port, values like `100n`/`4k7`), overlay-aware
+deck assembly + cache key, opt-in reliability-weighted fitting with
+DC/passivity checks, and a late-time fit-artifact guard that makes the printed
+bounce the first-pulse value (flags unsupported excursions). **Exit check:** a
+100 nF injection decap measurably changes the testboard bounce. Deferred: a
+component GUI editor, net-aware placement, probe-port loading beyond the
+open-circuit model.
+
 ### M4 — Signaling / EMI workflow
 - PRBS-style driver on one trace set → coupled EMI waveform + spectrum at the
   observer point; rise-time degradation metrics.

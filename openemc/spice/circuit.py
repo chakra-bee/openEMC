@@ -10,12 +10,13 @@ Units are SI throughout: seconds, volts, amperes, ohms, farads, henries.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
+from .components import Component, build_overlay
 from .netlist_writer import deck as _deck
 from .netlist_writer import fmt
 from .runner import SpiceResult
@@ -135,6 +136,7 @@ def build_esd_deck(
     *,
     gun: Gun | None = None,
     options: EsdDeckOptions | None = None,
+    components: Sequence[Component] | None = None,
     title: str | None = None,
 ) -> str:
     """Return a complete gun + board + probe + ``.tran`` deck.
@@ -143,20 +145,35 @@ def build_esd_deck(
     :func:`openemc.spice.subckt.build_board_subcircuit`).  The probe is left
     open apart from a 1e12 ohm DC path; its voltage is written to
     ``<raw_filename>`` as ``v(prb)``.
+
+    *components* is an optional validated overlay (see
+    :mod:`openemc.spice.components`).  Shunt elements attach at the board-side
+    port node, series elements are inserted between the source/measurement
+    node and the board port.  With no components the emitted deck is byte-for-
+    byte the M2 deck.
     """
 
     options = options or EsdDeckOptions()
     gun = gun or Gun(v0_v=options.v0_v)
     fragment = gun.netlist(options.inj_node, options.ref_node)
     board_name = _subcircuit_name(board_subcircuit_text)
+    overlay = build_overlay(
+        list(components or ()),
+        inj_node=options.inj_node,
+        ref_node=options.ref_node,
+        probe_node=options.probe_node,
+    )
 
     body: list[str] = [f"* --- board subcircuit ({board_name}) ---"]
     body.extend(_body_lines(board_subcircuit_text))
     body.append("* --- gun and measurement ---")
     body.extend(_body_lines(fragment.text))
+    if overlay.lines:
+        body.append("* --- user component overlay ---")
+        body.extend(overlay.lines)
     body.append(
-        f"Xboard {options.inj_node} {options.ref_node} "
-        f"{options.probe_node} {options.ref_node} {board_name}"
+        f"Xboard {overlay.inj_board_node} {options.ref_node} "
+        f"{overlay.probe_board_node} {options.ref_node} {board_name}"
     )
     body.append(
         f"Rprobe {options.probe_node} {options.ref_node} "

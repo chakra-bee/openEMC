@@ -262,6 +262,76 @@ def test_unknown_spice_option_warns(
     assert result.spice_result is not None
 
 
+def test_component_overlay_changes_rerun_spice_not_fdtd(
+    esd_scenario, recording_runner, fake_spice
+) -> None:
+    orchestrator = Orchestrator(
+        runner=recording_runner,
+        spice_runner=object(),
+        disk_cache=False,
+    )
+    components = [
+        {"refdes": "C1", "kind": "cap", "value": "100n", "at": "injection", "config": "shunt"}
+    ]
+    overlay = esd_scenario.with_updates(
+        spice={"voltage_kv": 4.0, "components": components}
+    )
+
+    orchestrator.run(esd_scenario)
+    assert recording_runner.calls == 2
+    assert len(fake_spice) == 1
+
+    orchestrator.run(overlay)
+    assert recording_runner.calls == 2  # FDTD reused
+    assert len(fake_spice) == 2
+    assert fake_spice[-1]["options"]["components"] == components
+
+
+def test_artifact_metadata_and_overlay_delta(
+    esd_scenario, recording_runner, fake_spice
+) -> None:
+    orchestrator = Orchestrator(
+        runner=recording_runner,
+        spice_runner=object(),
+        disk_cache=False,
+    )
+    components = [
+        {"refdes": "C1", "kind": "cap", "value": "100n", "at": "injection", "config": "shunt"}
+    ]
+    bare = orchestrator.run(esd_scenario)
+    overlay = orchestrator.run(
+        esd_scenario.with_updates(spice={"voltage_kv": 4.0, "components": components})
+    )
+
+    assert overlay.metrics["fit_artifact"]["flagged"] is False
+    assert overlay.spice_metadata["fit_artifact"]["flagged"] is False
+    delta = overlay.metrics["overlay_delta"]
+    assert delta["available"] is True
+    assert delta["bare_bounce_peak_v"] == pytest.approx(bare.metrics["bounce_peak_v"])
+    assert delta["delta_v"] == pytest.approx(0.0)
+
+
+def test_overlay_delta_is_absent_without_a_cached_bare_run(
+    esd_scenario, recording_runner, fake_spice
+) -> None:
+    orchestrator = Orchestrator(
+        runner=recording_runner,
+        spice_runner=object(),
+        disk_cache=False,
+    )
+    overlay = esd_scenario.with_updates(
+        spice={
+            "voltage_kv": 4.0,
+            "components": [
+                {"refdes": "C1", "kind": "cap", "value": "100n", "at": "injection"}
+            ],
+        }
+    )
+
+    result = orchestrator.run(overlay)
+    assert "overlay_delta" not in result.metrics
+
+
 def test_esd_requires_exactly_two_ports(tmp_path, recording_runner, fake_spice) -> None:
     scenario = Scenario(
         board=str(tmp_path / "unused.zip"),

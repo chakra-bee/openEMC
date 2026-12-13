@@ -23,8 +23,19 @@ Layouts (JSON)::
 :class:`openemc.em.runner.RunOptions`: only keys present are overridden, absent
 keys keep the solver defaults.  ``spice`` carries the ``esd_bounce`` gun
 parameters: ``voltage_kv`` (default 4), optional ``capacitance_pf``,
-``resistance_ohm`` and ``inductance_nh`` overrides; unknown keys are ignored
-with a warning.  The ``signaling`` workflow leaves ``spice`` unused.
+``resistance_ohm`` and ``inductance_nh`` overrides, plus an optional
+``components`` overlay list (M3).  A component is::
+
+    {"refdes": "C1", "kind": "cap", "value": "100n",
+     "at": "injection" | "probe", "config": "shunt" | "series", "net": "GND"}
+
+``kind`` is ``res`` / ``cap`` / ``ind``; ``value`` uses engineering notation
+(``100n``, ``4k7``, ``1n5``, ``2.2uF``, ``330R``).  Shunt elements sit across
+the selected port, series elements are inserted in its signal path.  The
+optional ``fit_weighted`` boolean opts into reliability-weighted vector
+fitting (useful on very low-coupling boards; off by default).  Unknown keys
+are ignored with a warning.  The ``signaling`` workflow leaves ``spice``
+unused.
 
 Coordinates are millimetres, times seconds, frequencies hertz (see the EM
 options documentation for the individual keys).
@@ -95,8 +106,8 @@ class Scenario:
         Sparse :class:`openemc.em.runner.RunOptions` overrides (millimetres,
         hertz, seconds where applicable).
     spice:
-        Sparse ``esd_bounce`` SPICE options (gun voltage/component overrides);
-        see the module docstring for the recognised keys.
+        Sparse ``esd_bounce`` SPICE options: gun voltage, IEC overrides and the
+        optional M3 ``components`` overlay; see the module docstring.
     name, notes:
         Human-readable identification and free-form notes.
     """

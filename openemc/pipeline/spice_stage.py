@@ -10,8 +10,11 @@ Scenario options (``Scenario.spice``) are human-friendly: ``voltage_kv``
 (kilovolts), ``capacitance_pf`` (picofarads), ``resistance_ohm`` (ohms) and
 ``inductance_nh`` (nanohenries).  They map onto :class:`openemc.spice.Gun`
 defaults; absent keys keep the IEC 61000-4-2 values (4 kV, 150 pF, 330 ohm,
-150 nH).  Unknown keys are ignored with a warning.  All quantities handed to
-the SPICE API are SI (volts, farads, ohms, henries, seconds).
+150 nH).  ``components`` is the M3 user overlay (see
+:mod:`openemc.spice.components`); ``fit_weighted`` opts into reliability-
+weighted vector fitting (see :mod:`openemc.spice.subckt`).  Unknown keys are
+ignored with a warning.  All quantities handed to the SPICE API are SI
+(volts, farads, ohms, henries, seconds).
 """
 
 from __future__ import annotations
@@ -32,18 +35,26 @@ from openemc.spice import (
     as_network,
     build_board_subcircuit,
     build_esd_deck,
+    build_overlay,
+    detect_fit_artifact,
+    parse_components,
     probe_waveform,
 )
+from openemc.spice.components import Component
 
 #: Default IEC 61000-4-2 precharge when the scenario does not override it, kV.
 DEFAULT_VOLTAGE_KV = 4.0
 
 #: Recognised ``Scenario.spice`` keys; the suffix names the input unit.
+#: ``components`` is the M3 user component overlay (see
+#: :mod:`openemc.spice.components`).
 SPICE_OPTION_KEYS = (
     "voltage_kv",
     "capacitance_pf",
     "resistance_ohm",
     "inductance_nh",
+    "components",
+    "fit_weighted",
 )
 
 #: Default probe node inside the generated ESD deck.
@@ -88,6 +99,7 @@ class SpiceStageResult:
     touchstone_path: Path
     directory: Path
     metadata: dict[str, Any] = field(default_factory=dict)
+    components: tuple[Component, ...] = ()
 
 
 def gun_from_options(options: Mapping[str, Any] | None) -> tuple[Gun, dict[str, Any]]:
@@ -153,11 +165,34 @@ def bounce_metrics(
     *,
     gun_voltage_v: float,
     node: str = DEFAULT_PROBE_NODE,
+    raw_probe: tuple[Any, Any] | None = None,
+    pulse_window_s: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """Return ground-bounce metrics from a transient :class:`SpiceResult`.
 
-    The bounce is the most negative probe voltage (trough) and the rebound is
-    the largest positive voltage.  Times are seconds, voltages volts.
+    The **headline** bounce is the most negative probe voltage in the first
+    pulse.  When :func:`openemc.spice.detect_fit_artifact` flags a late-time
+    excursion that the raw FDTD waveform does not support, the headline is
+    taken from the artifact-excluded first-pulse window and the global
+    (artifact-affected) extremum is reported separately under
+    ``spice_bounce_raw_global_v``.  Without an artifact the headline is the
+    ordinary global trough/crest, so existing behaviour is unchanged.
+
+    Parameters
+    ----------
+    result:
+        Parsed ngspice transient.
+    gun_voltage_v:
+        IEC 61000-4-2 precharge for provenance.
+    node:
+        Probe node (default ``prb``).
+    raw_probe:
+        Optional ``(time_s, voltage_v)`` from the raw forward FDTD probe; used
+        to check that a late feature is supported by the raw waveform.  The
+        first-pulse window itself defaults to 2 ns (override with
+        *pulse_window_s*).
+    pulse_window_s:
+        Optional explicit first-pulse window.
     """
 
     time_s, voltage_v = probe_waveform(result, node)
@@ -168,16 +203,45 @@ def bounce_metrics(
     if not np.all(np.isfinite(time)) or not np.all(np.isfinite(values)):
         raise ValueError("SPICE probe waveform contains non-finite samples")
 
+    raw_time = raw_voltage = None
+    if raw_probe is not None:
+        raw_time = np.asarray(raw_probe[0], dtype=float).reshape(-1)
+        raw_voltage = np.asarray(raw_probe[1], dtype=float).reshape(-1)
+    report = detect_fit_artifact(
+        time,
+        values,
+        raw_time_s=raw_time,
+        raw_voltage_v=raw_voltage,
+        pulse_window_s=pulse_window_s,
+    )
+
     trough = int(np.argmin(values))
     crest = int(np.argmax(values))
+    if report.flagged:
+        bounce = report.pulse_min_v
+        bounce_time = report.pulse_min_time_s
+        rebound = report.pulse_max_v
+        rebound_time = report.pulse_max_time_s
+    else:
+        bounce = float(values[trough])
+        bounce_time = float(time[trough])
+        rebound = float(values[crest])
+        rebound_time = float(time[crest])
+
     return {
-        "bounce_peak_v": float(values[trough]),
-        "bounce_peak_time_s": float(time[trough]),
-        "rebound_v": float(values[crest]),
-        "rebound_time_s": float(time[crest]),
+        "bounce_peak_v": float(bounce),
+        "bounce_peak_time_s": float(bounce_time),
+        "rebound_v": float(rebound),
+        "rebound_time_s": float(rebound_time),
         "gun_voltage_v": float(gun_voltage_v),
         "spice_probe_peak_v": peak_amplitude(values),
         "spice_duration_s": float(time[-1] - time[0]),
+        "pulse_window_s": [float(report.pulse_window_s[0]), float(report.pulse_window_s[1])],
+        "spice_bounce_pulse_v": float(report.pulse_min_v),
+        "spice_bounce_pulse_time_s": float(report.pulse_min_time_s),
+        "spice_bounce_raw_global_v": float(report.global_min_v),
+        "spice_bounce_raw_global_time_s": float(report.global_min_time_s),
+        "fit_artifact": report.as_metadata(),
     }
 
 
@@ -237,6 +301,12 @@ def run_esd_stage(
     directory = Path(out_dir).expanduser()
     directory.mkdir(parents=True, exist_ok=True)
     gun, gun_metadata = gun_from_options(spice_options)
+    component_warnings: list[str] = []
+    components = parse_components(
+        (spice_options or {}).get("components"), warnings=component_warnings
+    )
+    if component_warnings:
+        warnings.warn("; ".join(component_warnings), UserWarning, stacklevel=2)
 
     network = as_network(tuple(em_results))
     touchstone_path = directory / f"{_safe_name(board_name)}.s2p"
@@ -247,19 +317,39 @@ def run_esd_stage(
         network,
         fmax=fmax_hz,
         out_dir=directory,
+        weighted=bool((spice_options or {}).get("fit_weighted", False)),
     )
+    deck_options = EsdDeckOptions(v0_v=gun.v0_v)
     deck_text = build_esd_deck(
         subcircuit_text,
         gun=gun,
-        options=EsdDeckOptions(v0_v=gun.v0_v),
+        options=deck_options,
+        components=components,
         title=title,
     )
     result = runner.run(deck_text, directory)
 
+    overlay = build_overlay(
+        components,
+        inj_node=deck_options.inj_node,
+        ref_node=deck_options.ref_node,
+        probe_node=deck_options.probe_node,
+    )
     public_fit = _public_subcircuit_metadata(subcircuit_metadata)
+    component_metadata = {
+        "count": len(components),
+        "items": [component.as_metadata() for component in components],
+        "deck_lines": list(overlay.lines),
+        "board_nodes": {
+            "injection": overlay.inj_board_node,
+            "probe": overlay.probe_board_node,
+        },
+        "warnings": component_warnings,
+    }
     metadata = {
         "gun": gun_metadata,
         "subcircuit": public_fit,
+        "components": component_metadata,
     }
     return SpiceStageResult(
         result=result,
@@ -272,6 +362,7 @@ def run_esd_stage(
         touchstone_path=touchstone_path,
         directory=directory,
         metadata=metadata,
+        components=tuple(components),
     )
 
 

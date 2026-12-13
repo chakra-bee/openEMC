@@ -680,12 +680,19 @@ class Orchestrator:
         try:
             metrics = self._analyse(scenario, em_result)
             if spice_data is not None:
-                metrics.update(
-                    spice_stage.bounce_metrics(
-                        spice_data.result,
-                        gun_voltage_v=spice_data.gun.v0_v,
-                    )
+                raw_probe = _raw_probe_waveform(em_result)
+                spice_metrics = spice_stage.bounce_metrics(
+                    spice_data.result,
+                    gun_voltage_v=spice_data.gun.v0_v,
+                    raw_probe=raw_probe,
                 )
+                metrics.update(spice_metrics)
+                spice_data.metadata["fit_artifact"] = spice_metrics["fit_artifact"]
+                delta = self._overlay_delta(
+                    scenario, em_keys, spice_metrics, raw_probe=raw_probe
+                )
+                if delta is not None:
+                    metrics["overlay_delta"] = delta
         except Exception as exc:
             raise PipelineError("analysis", f"analysis failed: {exc}", cause=exc) from exc
         stage_times["analysis"] = time.monotonic() - stage_start
@@ -1083,6 +1090,57 @@ class Orchestrator:
         except (TypeError, ValueError) as exc:
             raise PipelineError("em", f"invalid EM options: {exc}", cause=exc) from exc
 
+    def _overlay_delta(
+        self,
+        scenario: Scenario,
+        em_keys: list[str],
+        current_metrics: dict[str, Any],
+        *,
+        raw_probe: tuple[Any, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Return the overlay-vs-bare bounce delta when the bare run is cached.
+
+        The bare SPICE result is only available when the same orchestrator has
+        already run the scenario without ``spice.components`` (the common
+        interactive comparison).  No extra FDTD or ngspice run is forced.
+        """
+
+        if not scenario.spice.get("components"):
+            return None
+        if len(em_keys) < 2:
+            return None
+        bare_options = {
+            key: value for key, value in scenario.spice.items() if key != "components"
+        }
+        bare_key = _digest(em_keys[0], em_keys[1], bare_options, scenario.name)
+        cached = self._memo.get(("spice", bare_key))
+        if cached is None:
+            return None
+        bare = spice_stage.bounce_metrics(
+            cached.result,
+            gun_voltage_v=cached.gun.v0_v,
+            raw_probe=raw_probe,
+        )
+        current = float(current_metrics.get("bounce_peak_v", float("nan")))
+        baseline = float(bare["bounce_peak_v"])
+        delta = current - baseline
+        relative = (
+            delta / baseline
+            if np.isfinite(baseline) and baseline != 0.0
+            else None
+        )
+        return {
+            "available": True,
+            "bare_bounce_peak_v": baseline,
+            "overlay_bounce_peak_v": current,
+            "delta_v": delta,
+            "relative": relative,
+            "bare_bounce_peak_time_s": float(bare["bounce_peak_time_s"]),
+            "overlay_bounce_peak_time_s": float(
+                current_metrics.get("bounce_peak_time_s", float("nan"))
+            ),
+        }
+
     def _analyse(self, scenario: Scenario, em_result: EmResult) -> dict[str, Any]:
         ports = tuple(getattr(em_result, "ports", ()))
         if not ports:
@@ -1168,6 +1226,15 @@ class Orchestrator:
             result.save(self._disk_em_dir(key))
         except Exception:  # noqa: BLE001 - caching is best effort
             return
+
+
+def _raw_probe_waveform(em_result: EmResult) -> tuple[Any, Any] | None:
+    """Return ``(time_s, voltage_v)`` for the raw forward-run probe port."""
+
+    for port in getattr(em_result, "ports", ()):
+        if not getattr(port, "is_source", False):
+            return port.time_s, port.voltage_v
+    return None
 
 
 def _coupling_or_none(em_result: EmResult, probe: Any, source: Any) -> float | None:
