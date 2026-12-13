@@ -35,6 +35,10 @@ from typing import Any
 #: Environment variable overriding the openEMS installation directory.
 ENV_OPENEMS_DIR = "OPENEMS_DIR"
 
+#: Environment variable overriding the Python interpreter that can import
+#: ``openEMS``/``CSXCAD`` (normally ``<openems_dir>/venv/bin/python``).
+ENV_OPENEMS_PYTHON = "OPENEMS_PYTHON"
+
 #: Environment variable overriding the ngspice executable.
 ENV_NGSPICE_BIN = "NGSPICE_BIN"
 
@@ -50,6 +54,21 @@ def default_openems_dir() -> Path:
 
     value = os.environ.get(ENV_OPENEMS_DIR)
     return Path(value).expanduser() if value else Path.home() / "opt" / "openEMS"
+
+
+def default_openems_python(openems_dir: Path | None = None) -> Path:
+    """Return the interpreter expected to import ``openEMS``/``CSXCAD``.
+
+    Resolution order: ``$OPENEMS_PYTHON``, then
+    ``<openems_dir>/venv/bin/python``.  The returned path is **not** checked
+    for existence here; :meth:`OpenEMCConfig.resolved_openems_python` does not
+    check either, and callers report a missing interpreter with context.
+    """
+
+    value = os.environ.get(ENV_OPENEMS_PYTHON)
+    if value:
+        return Path(value).expanduser()
+    return (openems_dir or default_openems_dir()) / "venv" / "bin" / "python"
 
 
 def default_ngspice_bin() -> Path | None:
@@ -91,6 +110,9 @@ class OpenEMCConfig:
     ----------
     openems_dir:
         openEMS installation prefix (contains ``python/`` and ``bin/``).
+    openems_python:
+        Python interpreter that can import the ``openEMS``/``CSXCAD``
+        bindings.  ``None`` falls back to ``<openems_dir>/venv/bin/python``.
     ngspice_bin:
         ngspice executable, or ``None`` when it is not installed.
     scratch_dir:
@@ -102,6 +124,7 @@ class OpenEMCConfig:
     """
 
     openems_dir: Path = field(default_factory=default_openems_dir)
+    openems_python: Path | None = field(default_factory=default_openems_python)
     ngspice_bin: Path | None = field(default_factory=default_ngspice_bin)
     scratch_dir: Path = field(default_factory=default_scratch_dir)
     length_unit: str = "mm"
@@ -119,6 +142,17 @@ class OpenEMCConfig:
         """Alias for :attr:`ngspice_bin`."""
 
         return self.ngspice_bin
+
+    @property
+    def resolved_openems_python(self) -> Path:
+        """Interpreter used to run openEMS, never ``None``.
+
+        An explicit :attr:`openems_python` wins; otherwise the conventional
+        ``<openems_dir>/venv/bin/python`` is returned (without checking that
+        it exists).
+        """
+
+        return self.openems_python or self.openems_dir / "venv" / "bin" / "python"
 
     @property
     def openems_python_dir(self) -> Path:
@@ -150,6 +184,12 @@ class OpenEMCConfig:
             value = data.get(key, paths.get(key))
             if value:
                 updates[key] = Path(str(value)).expanduser()
+
+        openems_python = data.get("openems_python", paths.get("openems_python"))
+        if openems_python:
+            updates["openems_python"] = Path(str(openems_python)).expanduser()
+        elif "openems_dir" in updates and not os.environ.get(ENV_OPENEMS_PYTHON):
+            updates["openems_python"] = updates["openems_dir"] / "venv" / "bin" / "python"
 
         ngspice = data.get(
             "ngspice_bin",
@@ -206,11 +246,13 @@ __all__ = [
     "ENV_CONFIG",
     "ENV_NGSPICE_BIN",
     "ENV_OPENEMS_DIR",
+    "ENV_OPENEMS_PYTHON",
     "ENV_SCRATCH_DIR",
     "OpenEMCConfig",
     "default_config_path",
     "default_ngspice_bin",
     "default_openems_dir",
+    "default_openems_python",
     "default_scratch_dir",
     "load",
     "load_config",
