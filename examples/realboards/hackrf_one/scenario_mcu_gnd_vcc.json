@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "name": "hackrf-one-mcu-gnd-vcc",
+  "notes": "Rail response: 4 kV IEC 61000-4-2 strike on the LPC4320 (U23) pin 134 GND pad (net GND), observing the regulated 3.3 V VCC rail at the same package, U23 pin 4. The injection region, em options and gun are identical to scenario_mcu_gnd_esd.json; the probe is identical to scenario_shield_vcc.json, so the VCC numbers are directly comparable across the shield strike and the MCU GND strike. This is the BARE baseline (no decap overlay): the current 2-port chain realises the probe as an ideal voltage-sense port (Z22 is not fitted), so a linear probe shunt cannot load the measured rail; the 1.4 uF local bank is therefore only an overlay variant, and this bare row is an upper bound on the decapped VCC-VSS differential. The overlay variant is scenario_mcu_gnd_vcc_nodecap.json (the '_nodecap' suffix is the file name requested by this wave; it denotes the probe-node capacitor variant). 4-layer HackRF One (CERN-OHL-P v2); board data is not committed (see README.md).",
+  "board": "external/agni-samples/odb/kicad/hackrf-one.odb.tgz",
+  "workflow": "esd_bounce",
+  "regions": [
+    {
+      "name": "ESD_MCU_GND",
+      "kind": "injection",
+      "x": 160.031,
+      "y": -144.918,
+      "z": 1.5814,
+      "layer": "C1F",
+      "net": "GND",
+      "radius": 0.5,
+      "component": "U23",
+      "pin": "134",
+      "distance": 0.0,
+      "snapped": true
+    },
+    {
+      "name": "VCC_RAIL_U23",
+      "kind": "observation",
+      "x": 161.7986,
+      "y": -137.13768,
+      "z": 1.5814,
+      "layer": "C1F",
+      "net": "VCC",
+      "radius": 0.5,
+      "component": "U23",
+      "pin": "4",
+      "distance": 0.0,
+      "snapped": true
+    }
+  ],
+  "em": {
+    "cell_size_mm": 1.5,
+    "padding_mm": 5.0,
+    "fmax_hz": 10000000000.0,
+    "end_time_s": 5e-09,
+    "region_mm": [112.0, -150.0, 180.0, -114.0],
+    "num_threads": 4,
+    "timeout_s": 600.0,
+    "verbose": 2,
+    "refine_thin_features": false,
+    "refine_vias": false
+  },
+  "spice": {
+    "voltage_kv": 4.0
+  }
+}

@@ -159,21 +159,275 @@ lead). All three strikes sit well inside the same coupling window; the probe at
   modelled (M1), so this is the shield-net-to-plane path, not a full chassis
   model.
 - **MCU GND (direct plane injection):** a ground lead of the digital core
-  stitched straight into the plane network. The single-Gaussian FDTD coupling is
-  the *lowest* of the three because a GND pin is locally shunted — the closest
-  `C1F`–`C4B` ground via is only 1.5 mm from U23-134 — so the strike current
-  returns locally instead of being funnelled toward mid-board. The full-board
-  ngspice response tells the complementary story: the MCU strike has the
-  largest late rebound (+20.15 mV), a low-impedance direct drive of the plane
-  near the digital core. Note the different waveform ordering (rebound at
-  2.17 ns precedes the −3.89 mV trough at 2.87 ns): this is a late ~2 ns ring,
-  not the fast gun-edge trough seen on the connector strikes.
+  stitched straight into the plane network. The single-Gaussian FDTD coupling
+  *ratio* is the *lowest* of the three because a GND pin is locally shunted —
+  the closest `C1F`–`C4B` ground via is only 1.5 mm from U23-134 — so the strike
+  current returns locally instead of being funnelled toward mid-board. (The
+  ratio is not the transfer impedance; see *GND-pin strike: where the current
+  goes* below.) The full-board ngspice response tells the complementary story:
+  the MCU strike has the largest late rebound (+20.15 mV), a low-impedance
+  direct drive of the plane near the digital core. Note the different waveform
+  ordering (rebound at 2.17 ns precedes the −3.89 mV trough at 2.87 ns): the
+  "2 ns" is the time of an envelope maximum of a ~5 GHz ring, not a 2 ns
+  period (analysis below).
 
-So the two views are consistent: the FDTD ratio ranks how strongly a single
-port excitation reaches the probe, while the SPICE bounce ranks how the
-full-board network rings under the gun waveform. The shield is the strongest
-single-frequency launcher; the MCU ground is the strongest low-impedance plane
-drive but also the best locally shunted.
+The two views answer different questions: the FDTD ratio is a voltage ratio
+for one port excitation, while the SPICE bounce ranks how the full-board
+network rings under the gun waveform. Because the three FDTD ports inject
+different currents, the ratio is not a cross-strike transfer metric — the
+`Z11`/`Z21` table below is. The shield is the strongest single-frequency
+launcher per unit voltage; the MCU ground is the strongest plane drive per amp
+but also the most inductive at its own port.
+
+## GND-pin strike: where the current goes
+
+The U23-134 strike is the only one of the three that is *galvanically* tied to
+the reference plane: the pad is a 1.5 mm × 0.29 mm LQFP lead on `C1F`, sitting
+0.236 mm above the solid `C2` ground plane, and it is routed by a short trace to
+a through via. Everything below is read from the ODB++ design data (no
+simulation) or from the cached forward/reverse FDTD port data.
+
+### Current exit map
+
+The eight U23 `GND` pins are **3, 18, 22, 39, 75, 108, 134, 137**. For all
+eight, the copper below the pad is the same: `C2` = solid `GND`, `C3` = the
+`VCC` pour (the `VAA` pour ends at x ≈ 121 mm, well left of U23), `C4B` = no
+`GND` pour under the package. The table gives the local fanout; trace widths
+are 0.20–0.25 mm and every via is a `C1F`→`C4B` through via.
+
+| Pin | Nearest GND via | Routed trace to it | GND vias ≤1 / 2 / 5 mm |
+|---|---|---|---|
+| 3 | 1.541 mm | 1.615 mm | 0 / 1 / 4 |
+| 18 | 1.628 mm | 1.623 mm | 0 / 1 / 3 |
+| 22 | 1.629 mm | 1.593 mm | 0 / 1 / 2 |
+| 39 | 1.628 mm | 1.618 mm | 0 / 1 / 3 |
+| 75 | 2.238 mm | 2.361 mm | 0 / 0 / 5 |
+| 108 | 1.629 mm | 1.729 mm | 0 / 1 / 2 |
+| **134** | **1.476 mm** | **1.468 mm** | 0 / 1 / 2 |
+| 137 | 2.110 mm (same via as 134) | 2.563 mm | 0 / 0 / 3 |
+
+- **The primary shunt** is the via 1.476 mm from U23-134 at
+  (158.982, −143.880) mm: net `GND`, 0.51 mm drill hole / 0.94 mm copper pad
+  (ODB `.geometry` = `VIA_ROUNDD939800`), spanning `C1F`→`C4B`. It is also
+  the exit for pin 137 (a 2.56 mm two-segment trace), so the 134/137 pair share
+  one via. Pin 134 alone reaches it with a 1.47 mm, 0.25 mm-wide trace. The six
+  single-pin neighbours use 0.635 mm / 1.07 mm vias, so the shared via is the
+  smallest of the local GND fanout.
+- **The via taps `C2` almost immediately.** The pad-to-`C2` distance is
+  0.236 mm; the barrel then continues another 1.08 mm to `C3` and 0.236 mm to
+  `C4B`. `C3` has an anti-pad at the via (it is `VCC`, not `GND`), and `C4B`
+  has only an isolated 0.94 mm pad and no pour, so the lower 1.08 mm of the
+  via is a **stub**, not a second exit. Electrically the current leaves the
+  strike into `C2` within ~1.5 mm.
+- **The other six GND pins are parallel local shunts on the board** — each has
+  its own via at 1.54–2.24 mm — but they are *not* shorted to pin 134 on
+  `C1F`. They are tied only through the die's internal `VSS` network, which the
+  EM model does not contain. The FDTD therefore shunts the strike through the
+  pin-134 via alone; the real package can divide some current into the other
+  seven fanouts.
+- **The plane is the sink.** `C2` is one continuous 7663 mm² `GND` pour with
+  406 `GND` vias board-wide. Around the strike there are 2 `GND` vias within
+  5 mm, 9 within 10 mm and 20 within 15 mm (~2.6–2.8 per cm²); seven `GND`
+  vias lie inside the 23.5 mm package footprint. The plane spreads the
+  current radially; there is no split to cross.
+- **Coupling to the VCC rail is local and geometric.** Pin 134 is flanked by
+  pin 133 (`GPIO3_14`) at 0.50 mm and pin 135 (**`VCC`**) at 0.50 mm; pin 132
+  (`GPIO3_13`) is at 1.00 mm, pin 136 (**`VCC`**) at 1.01 mm and pin 137
+  (`GND`) at 1.50 mm. The nearest non-GND vias are two **`VCC`** vias at
+  1.94 mm and 2.68 mm, plus a `/mcu/usb/power/RESET` via at 2.90 mm. The `C3`
+  `VCC` plane is only 1.08 mm below `C2`. That is the path by which a *ground*
+  strike becomes a *rail* disturbance.
+
+An openEMS current-density/field dump would show the spreading directly, but
+the current runner does not expose it without a custom post-processing step;
+that is deferred, and the exit map above is reconstructed from the ODB geometry
+plus the port impedances.
+
+### Plane and package geometry
+
+Under the 23.5 mm × 23.5 mm LQFP144 body, `C2` is 86.0 % copper with 34 void
+components, the largest 6.5 mm²; the voids are via/pad anti-pad clearances, not
+a plane split — the largest is a cluster around four non-GND vias (I2C1_SDA,
+RESET, RX_MIX_BP, TX_AMP) — and ≈85 % is also the plane's coverage of the full
+board bounding box, so the package is typical rather than a void. `C3` under U23
+is the 4585 mm² `VCC` pour (the 2428 mm² `VAA` pour
+does not reach the package), and `C4B` is 0 % `GND` there. The 14 × 100 nF
+`VCC` ring (C128–C142, no C136) has
+its `GND` pads 3.2–10.3 mm from the nearest U23 `GND` pin (median 4.2 mm), each
+about 1.0 mm from a `GND` via. C138 is the only other component within 3 mm of
+pin 134 (its `VCC` pad is 2.85 mm away; its `GND` pad is 3.87 mm away). The next
+closest `GND` pads to pin 134 are C137 (4.25 mm) and C139 (4.79 mm).
+
+### How well is the strike shunted? |Z11| and |Z21|
+
+`Z11` is the input impedance at the injection port with the probe open;
+`Z21` is the open-circuit transfer impedance to the fixed mid-board probe
+(40–61 mm from the three strike points). Both come from the full 2 × 2 `Z`
+matrix built from the cached forward and reverse FDTD runs. The 50 MHz–1 GHz
+columns are the nearest stored bins (50.0, 99.75, 497.75 and 995.25 MHz); the
+10 MHz column is below the 50 MHz FDTD band and uses the vector-fit
+low-frequency extrapolation, so treat it as indicative.
+
+| Strike | \|Z11\| 10 MHz* | 50 MHz | 100 MHz | 500 MHz | 1 GHz | L_eff (50–225 MHz) |
+|---|---|---|---|---|---|---|
+| USB D+ (J1-14) | 0.014 Ω | **0.087 Ω** | 0.18 Ω | 0.53 Ω | 1.44 Ω | 0.38 nH |
+| USB shield (J1-6) | 0.020 Ω | **0.058 Ω** | 0.22 Ω | 0.87 Ω | 2.17 Ω | 0.47 nH |
+| MCU GND (U23-134) | 0.058 Ω | **0.33 Ω** | 0.58 Ω | 2.88 Ω | 5.78 Ω | 0.85 nH |
+
+These are very low impedances: `S11` is within about 0.1–0.6 % of unity
+(`1−S11 ~ 1e-3`), so each value is a small difference of large numbers. The fits
+flag mild non-passivity on the D+/shield runs near 100 MHz (Re `Z11` ≈
+−0.15 Ω), which is extraction noise; read the table as a ranking (the 3–6×
+separation is robust) and the 50 MHz D+ value as the anchor that reproduces the
+earlier ~0.09 Ω result, not as a calibrated ±5 % impedance.
+
+**The expected ranking is inverted.** The MCU GND strike has the *highest*
+`|Z11|` of the three, not the lowest — 3.8× the D+ strike and 5.7× the shield
+strike at 50 MHz. The reason is visible in the exit map: the D+ pad and shield
+tab sit directly over `C2` (0.21 mm gap, no via in the launch), while the MCU
+pin is behind a 1.47 mm trace and a 0.51 mm through via, i.e. ~0.85 nH of
+series fanout. The via is a very good *local shunt* — it dumps the current into
+`C2` 1.5 mm from the pin — but it cannot make the *port* look like a short at
+low frequency; at 1 GHz the fanout is 5.8 Ω.
+
+The low FDTD **coupling ratio** (5.68 × 10⁻⁴) is therefore not evidence that
+the MCU strike is better shunted. The three FDTD runs do not inject the same
+current: their source-current peaks are 0.208 mA (D+), 0.169 mA (shield) and
+0.041 mA (MCU GND), and their incident-wave amplitudes at 50 MHz differ by
+~3×. The ratio divides by a port voltage that is itself set by the port
+geometry. The apples-to-apples quantity is `|Z21|`: at 50 MHz it is
+**3.81 mΩ for the MCU GND strike**, 1.45 mΩ for D+ and 0.79 mΩ for the shield
+(at 1 GHz: 3.01 / 1.14 / 0.69 mΩ). The MCU GND strike is the **strongest**
+plane drive per amp, because it is a galvanic via launch into `C2`; the
+connector strikes are capacitively coupled across the 0.21 mm gap. The
+same-gun SPICE result agrees: the MCU strike has the largest SPICE rebound
+(20.15 mV vs 6.86 mV for D+ and 8.78 mV for the shield) and a late trough. The
+local via confines the current, but the compact galvanic launch is the most
+efficient coupler into the plane mode.
+
+### What the "2 ns ring" is
+
+The +20.15 mV feature at 2.17 ns is **not a 2 ns oscillation period**. The
+MCU GND probe waveform rings at ~5.0 GHz — local peaks are ~0.20 ns apart and
+the FFT peak is 5.04 GHz — the same 5 GHz band as the FDTD Gaussian source
+(peak frequencies 4.6–5.8 GHz) and the fitted poles (5–10 GHz). The 2.17 ns
+number is the time of an *envelope maximum* of that 5 GHz ring, not a round-trip
+time. A board-scale cavity would ring at 0.5–0.9 GHz (period 1.1–2.0 ns for
+the 120 mm × 75 mm board), and the 68 mm × 36 mm coupling window would ring at
+~1.1–2.2 GHz; neither matches the 0.20 ns carrier. At 0.15–0.2 mm/ps, 0.20 ns
+is a ~30–40 mm round trip — the LQFP package (23.5 mm) plus fanout scale, not a
+300–400 mm board round trip. So the late feature is a launch/package-scale
+5 GHz oscillation whose amplitude peaks at 2.17 ns; the slow part of the
+response is the gun's ~26 MHz / tens-of-ns RC tail. It sits at the upper edge
+of the FDTD band and should be read as a port/fit feature, not as a board
+cavity resonance (the fit-artifact guard does not flag it: the raw FDTD
+supports a late feature at 0.78 of the first-pulse magnitude, but the 5 ns FDTD
+record cannot separate a physical 5 GHz ring from the excitation spectrum).
+
+### The three protection layers
+
+**(a) Board copper topology — what the simulation models.** Every GND pin is
+via-fanned into `C2` within 1.5–2.2 mm (seven vias for eight pins; 134/137
+share one), through 0.20–0.25 mm traces. `C2` is a continuous 7663 mm² plane
+0.236 mm below the pad, stitched by 406 GND vias; under U23 it has only
+anti-pad perforation, no split. The pin-to-plane path is ~0.85 nH, giving
+`|Z11|` = 0.33 Ω at 50 MHz and 5.8 Ω at 1 GHz. The 14 × 100 nF decap ring ties
+`VCC` to the same local ground at 3.2–10.3 mm. This is the entire protection
+that the EM model sees: a short, local, low-inductance fanout into a solid
+plane.
+
+**(b) What the model does NOT include.** The LQFP package internals (bond
+wires, die, internal `VSS`/`VDD` distribution, pin-to-pin coupling inside the
+package); the LPC4320's on-die ESD/protection cells; the fact that the die ties
+all eight `GND` pins together (the EM model shunts the strike through pin 134's
+via alone); components as geometry (the 14 decaps are one SPICE shunt with no
+ESR/ESL/placement, the TVS is an overlay, there is no regulator, DC operating
+point or load — the board is unpowered); probe loading (the 2-port chain
+realises the probe as an ideal voltage sense, `Z22` is not fitted, so probe-side
+decaps cannot load the rail); and mesh detail (1.5 mm cells, no via/thin-feature
+refinement, sub-cell copper rasterised).
+
+**(c) Real-world context — general knowledge, not simulation.** A strike into
+a `GND` pin is the most benign single-pin ESD event *for the IC itself*: the
+whole ground system absorbs it, the pin is not a signal input, and the on-die
+cell sees a common-mode event rather than a signal-pin clamp. The real hazards
+are different: (i) the `VDD`−`VSS` differential across the die when the local
+ground lifts under the strike current (the pin/via inductance plus the die's
+`VSS` network); (ii) coupling into adjacent pins — here `VCC` at 0.50 mm and
+1.01 mm, `GPIO3_14`/`GPIO3_13` at 0.50/1.00 mm, and a `VCC` via at 1.94 mm;
+(iii) system-level brown-out through the rail disturbance. For the brown-out
+chase this is the important inversion: a `GND`-pin strike is the benign case
+for the pin's own ESD cell but the *worst* case for the local reference/rail,
+because it galvanically drives the plane. The dangerous mechanism is ground
+lift across the die / rail disturbance, not the pin clamp.
+
+### The MCU VCC rail during the same GND strike
+
+The same 4 kV strike is repeated with the probe moved to the U23-4 `VCC` pad
+((161.799, −137.138) mm, `C1F`/`VCC`, 7.9 mm from the strike) — the identical
+probe used in the shield→VCC rail rows above, so the numbers are directly
+comparable. The decap variant declares the 1.4 µF ring as one shunt at the
+probe.
+
+| Strike | Decap overlay | Dip | Spike | Peak-to-peak | % of 3.3 V | Fit artifact |
+|---|---|---|---|---|---|---|
+| USB shield | none | −5.71 mV @ 1.19 ns | +9.22 mV @ 1.11 ns | 14.9 mV | 0.45 % | no |
+| USB shield | 1.4 µF at probe | −6.00 mV @ 1.19 ns | +9.42 mV @ 2.16 ns | 15.4 mV | 0.47 % | no |
+| **MCU GND** | none | **−104.0 mV @ 1.33 ns** | **+62.7 mV @ 1.23 ns** | **166.7 mV** | **5.05 %** | no |
+| **MCU GND** | 1.4 µF at probe | **−102.9 mV @ 1.09 ns** | **+66.5 mV @ 1.19 ns** | **169.4 mV** | **5.13 %** | no |
+
+The bare rows are `scenario_mcu_gnd_vcc.json`; the 1.4 µF rows are
+`scenario_mcu_gnd_vcc_nodecap.json`. The `_nodecap` suffix here means
+"probe-node capacitor" (the variant requested for this wave), which is the
+opposite of the shield scenarios' `_nodecap` baseline naming — the file notes
+say so explicitly.
+
+Ground-point injection at the MCU is **much worse for the local rail**: about
+11× the shield strike's peak-to-peak and 18× its dip. The FDTD voltage ratio
+rises only 1.9× (8.94 × 10⁻⁴ → 1.69 × 10⁻³) because the FDTD Gaussian is a
+5 GHz-band probe and the source currents differ; the SPICE gun is the
+same 4 kV / 11.7 A apples-to-apples comparison. The MCU row's ring envelope also
+decays more slowly than the shield row's: the minimum in the 5–10 ns window is
+−43.6 mV, −24.8 mV at 10–20 ns, −14.7 mV at 20–40 ns, −9.4 mV at 40–80 ns
+(the shield row's slow tail is +1 to +3 mV). That ~100 ns decay is the
+brown-out-relevant timescale; the 100 mV fast ring is the 5 GHz port feature
+discussed above. The probe-side 1.4 µF overlay changes the result by only
+1–6 %, in both directions: as documented for the shield rows, the present
+ideal-voltage-sense probe model cannot be loaded, so the bare row is an
+**upper bound** on the decapped differential. No MCU row is flagged by the
+fit-artifact guard; separately, the Z21 rational fit has 27.5 % median / 110 %
+p90 error, so the "11×" is an order-of-magnitude result, not a calibrated
+prediction.
+
+**What this can and cannot see (brown-out mechanism).** When the strike
+current enters the MCU ground pin, the local reference — the `C2` plane under
+U23 plus the GND-pin fanout — lifts by `L di/dt` across the ~0.85 nH
+pin-to-via path (of order a few volts at the ESD edge), while the 14 × 100 nF
+ring ties `VCC` to that same local reference. The 40 mm transfer impedance is
+only 3.8 mΩ (≈45 mV at 12 A), so the local reference moves by volts while the
+board-wide plane moves by tens of mV; that ratio is the ground lift across the
+die. The decaps therefore hold
+`VCC`−`VSS_local` together: both ride up in common mode, and a single-ended
+`VCC`-vs-local-plane probe sees only the residual differential — the 5 % p-p
+above is the *unloaded* upper bound, not the decapped die differential. What
+the probe cannot see is the common-mode lift of the whole local reference
+against the regulator and other ICs, and the die-internal `VSS`/`VDD`
+distribution; that `VCC`−`VSS`-at-the-die versus distant-ground differential is
+the quantity that can brown out the core. In general (not simulation), the
+`GND`-pin strike is the benign case for the IC's own ESD cell and the dangerous
+case for the reference system: the model bounds the local `VCC`−`C2`
+disturbance at a few percent of 3.3 V and shows it is ~11× the shield strike,
+but it does not measure the common-mode ground lift or the die-internal
+differential that the brown-out mechanism actually depends on.
+
+Reproduce the two new runs (the first is the bare baseline and reuses the
+cached MCU GND FDTD extraction; the second adds the probe capacitor and is
+SPICE-only):
+
+```bash
+venv/bin/openemc-run examples/realboards/hackrf_one/scenario_mcu_gnd_vcc.json
+venv/bin/openemc-run examples/realboards/hackrf_one/scenario_mcu_gnd_vcc_nodecap.json
+```
 
 ## TVS comparison: what the real part changes
 

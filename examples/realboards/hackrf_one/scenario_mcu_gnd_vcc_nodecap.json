@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "name": "hackrf-one-mcu-gnd-vcc-nodecap",
+  "notes": "Rail response probe-capacitor variant for scenario_mcu_gnd_vcc.json: the same 4 kV strike on the LPC4320 (U23) pin 134 GND pad and the same VCC probe at U23 pin 4, with the MCU's local VCC decoupling bank declared as one equivalent shunt capacitor at the probe: the fourteen 100 nF 0402 capacitors ringing U23 (C128-C142, no C136) sum to 1.4 uF (design-data assumption; ESR/ESL not modelled). The EM extraction is identical, so this is a SPICE-only rerun against cached FDTD data. IMPORTANT MODEL LIMIT: the current 2-port chain realises the probe as an ideal voltage-sense port (Z22 is not fitted), so this linear shunt cannot load the measured rail; the run differs from the bare baseline by only ~1-6% (solver/timestep level), not a physical stiffening. The bare baseline is scenario_mcu_gnd_vcc.json. The '_nodecap' suffix is the file name requested by this wave (probe-node capacitor), not the no-cap baseline used by the shield scenarios. 4-layer HackRF One (CERN-OHL-P v2); board data is not committed (see README.md).",
+  "board": "external/agni-samples/odb/kicad/hackrf-one.odb.tgz",
+  "workflow": "esd_bounce",
+  "regions": [
+    {
+      "name": "ESD_MCU_GND",
+      "kind": "injection",
+      "x": 160.031,
+      "y": -144.918,
+      "z": 1.5814,
+      "layer": "C1F",
+      "net": "GND",
+      "radius": 0.5,
+      "component": "U23",
+      "pin": "134",
+      "distance": 0.0,
+      "snapped": true
+    },
+    {
+      "name": "VCC_RAIL_U23",
+      "kind": "observation",
+      "x": 161.7986,
+      "y": -137.13768,
+      "z": 1.5814,
+      "layer": "C1F",
+      "net": "VCC",
+      "radius": 0.5,
+      "component": "U23",
+      "pin": "4",
+      "distance": 0.0,
+      "snapped": true
+    }
+  ],
+  "em": {
+    "cell_size_mm": 1.5,
+    "padding_mm": 5.0,
+    "fmax_hz": 10000000000.0,
+    "end_time_s": 5e-09,
+    "region_mm": [112.0, -150.0, 180.0, -114.0],
+    "num_threads": 4,
+    "timeout_s": 600.0,
+    "verbose": 2,
+    "refine_thin_features": false,
+    "refine_vias": false
+  },
+  "spice": {
+    "voltage_kv": 4.0,
+    "components": [
+      {
+        "refdes": "C_VCC_BANK",
+        "kind": "cap",
+        "value": "1.4u",
+        "at": "probe",
+        "config": "shunt",
+        "net": "GND"
+      }
+    ]
+  }
+}
