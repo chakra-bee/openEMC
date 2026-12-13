@@ -326,15 +326,66 @@ def attach_packages(
                 )
 
 
+def parse_eda_net_names(text: str) -> list[str]:
+    """Return the ``NET`` declaration names from ``eda/data``, in file order.
+
+    The ``NET`` records in ``eda/data`` are the numbering used by the ``TOP``
+    toeprint records of the component file.  Their order does **not** always
+    match the ``$<n> <name>`` serial numbers of the cadnet netlist (KiCad's
+    exporter, for instance, lists extra nets such as power flags in
+    ``eda/data``), so the names must be mapped back by name.
+
+    Exporters that write no ``NET`` records yield an empty list; callers then
+    keep the raw ``TOP`` net index.
+    """
+
+    names: list[str] = []
+    for raw_line in text.lstrip("\ufeff").splitlines():
+        line = raw_line.strip()
+        if len(line) < 4 or line[:4].upper() != "NET ":
+            continue
+        name = line[4:].strip()
+        names.append(name or f"$NET{len(names)}")
+    return names
+
+
+def remap_pin_net_indices(
+    components: list[Component],
+    eda_net_names: list[str],
+    net_by_name: dict[str, int],
+) -> int:
+    """Rewrite ``TOP`` net indices from ``eda/data`` order to cadnet indices.
+
+    Returns the number of component pins whose index changed.  Names missing
+    from *net_by_name* (nets the cadnet netlist does not carry) are left
+    untouched; the reader then drops them from :func:`net_pin_map` output as
+    out of range.
+    """
+
+    if not eda_net_names:
+        return 0
+    lookup = {name.casefold(): index for name, index in net_by_name.items()}
+    changed = 0
+    for component in components:
+        for pin in component.pins:
+            if pin.net_index is None or not 0 <= pin.net_index < len(eda_net_names):
+                continue
+            target = lookup.get(eda_net_names[pin.net_index].casefold())
+            if target is not None and target != pin.net_index:
+                pin.net_index = target
+                changed += 1
+    return changed
+
+
 def net_pin_map(
     components: list[Component],
     net_count: int | None = None,
 ) -> dict[int, list[ComponentPin]]:
     """Group component pins by their ODB++ net index.
 
-    ``TOP`` net indices refer to the ``NET`` order in ``eda/data``; in practice
-    this matches the serial numbers of the cadnet netlist, so the reader can use
-    them directly.  Out-of-range indices are ignored.
+    Indices are expected to be cadnet serial numbers by this point; the reader
+    remaps ``eda/data`` ordering with :func:`remap_pin_net_indices` first.
+    Out-of-range indices are ignored.
     """
 
     result: dict[int, list[ComponentPin]] = {}

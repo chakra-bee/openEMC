@@ -17,6 +17,7 @@ htmlcov/
 *.tdf
 sim_out/
 runs/
+*_run/
 
 # --- KiCad / EDA intermediates ---
 *.kicad_pcb-bak

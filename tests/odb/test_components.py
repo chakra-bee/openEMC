@@ -8,7 +8,9 @@ from openemc.odb.components import (
     attach_packages,
     net_pin_map,
     parse_components,
+    parse_eda_net_names,
     parse_eda_packages,
+    remap_pin_net_indices,
 )
 from openemc.odb.model import BBox
 
@@ -54,6 +56,40 @@ def test_component_placement_properties_and_pins() -> None:
     assert [pin.number for pin in component.pins] == ["1", "2"]
     assert [pin.net_index for pin in component.pins] == [1, 2]
     assert component.pins[0].position.x == pytest.approx(4.7)
+
+
+def test_eda_net_names_keep_declaration_order() -> None:
+    text = """\
+UNITS=MM
+NET $NONE$
+NET GND
+NET /mcu/usb/power/USB_SHIELD
+NET Net-(J1-Pad3)
+PKG PART 0 0 0 1 1;
+"""
+    assert parse_eda_net_names(text) == [
+        "$NONE$",
+        "GND",
+        "/mcu/usb/power/USB_SHIELD",
+        "Net-(J1-Pad3)",
+    ]
+    assert parse_eda_net_names("UNITS=MM\nPKG PART 0 0 0 1 1;\n") == []
+
+
+def test_pin_net_indices_remap_from_eda_order_to_cadnet_serial() -> None:
+    parsed = parse_components(
+        "UNITS=MM\nCMP 0 5 5 0 N J1 PART\n"
+        "TOP 0 4 5 0 N 2 0 1\n"
+        "TOP 1 6 5 0 N 3 0 2\n",
+        "MM",
+    )
+    # eda/data lists an extra PWR net, so SIG1 is its third declaration while
+    # the cadnet netlist gives it $2.
+    names = ["$NONE$", "PWR", "SIG1", "SIG2"]
+    changed = remap_pin_net_indices(parsed.components, names, {"PWR": 3, "SIG1": 2, "SIG2": 4})
+    assert changed == 1
+    assert [pin.net_index for pin in parsed.components[0].pins] == [2, 4]
+    assert set(net_pin_map(parsed.components, 5)) == {2, 4}
 
 
 def test_eda_packages_and_attachment() -> None:

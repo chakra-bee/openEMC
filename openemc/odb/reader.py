@@ -42,7 +42,9 @@ from .components import (
     attach_packages,
     net_pin_map,
     parse_components,
+    parse_eda_net_names,
     parse_eda_packages,
+    remap_pin_net_indices,
 )
 from .matrix import parse_matrix
 from .model import (
@@ -614,7 +616,21 @@ def load(path: str | Path, step: str | None = None) -> Board:
     attach_packages(components, packages)
 
     # Attach component pins to nets.  TOP net indices refer to the NET order in
-    # eda/data, which matches the cadnet serial numbers for the dialects we see.
+    # eda/data, which is not guaranteed to match the cadnet serial numbers
+    # (KiCad's exporter lists extra nets there), so remap by net name first.
+    if eda_text:
+        eda_net_names = parse_eda_net_names(eda_text)
+        if eda_net_names:
+            net_by_name: dict[str, int] = {}
+            for net in nets:
+                if not net.is_none:
+                    net_by_name.setdefault(net.name, net.index)
+            remapped = remap_pin_net_indices(components, eda_net_names, net_by_name)
+            if remapped:
+                warnings.append(
+                    f"remapped {remapped} component pin(s) from eda/data NET order "
+                    "to cadnet net numbers"
+                )
     pin_owner: dict[int, str] = {}
     for component in components:
         for pin in component.pins:

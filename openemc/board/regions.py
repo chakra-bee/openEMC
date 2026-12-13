@@ -12,7 +12,7 @@ Everything here is pure Python and works on the simulator-agnostic
 from __future__ import annotations
 
 import math
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -170,6 +170,92 @@ def _anchor_entries(
     return entries
 
 
+@dataclass(frozen=True)
+class _NetAnchor:
+    """One point carrying a net name, used for nearest-anchor lookups."""
+
+    x: float
+    y: float
+    net: str
+    refdes: str | None = None
+    pin: str | None = None
+
+
+class _NetAnchorIndex:
+    """Uniform-grid spatial index over every netlist anchor of a board.
+
+    Boards with hundreds of nets and thousands of net points make the obvious
+    "scan every anchor" lookup quadratic: inferring a large plane's net alone
+    probes thousands of vias/pads, and each probe used to rebuild and scan all
+    net anchors.  Anchors are bucketed into 1 mm cells so a query only visits
+    the few cells within its tolerance.
+    """
+
+    #: Grid cell size in millimetres.
+    CELL_MM = 1.0
+
+    def __init__(self, board: Board) -> None:
+        unique: dict[tuple[str, float, float], _NetAnchor] = {}
+        for net in board.nets:
+            if net.is_none:
+                continue
+            for x, y, refdes, pin in _anchor_entries(board, net):
+                key = (net.name, float(x), float(y))
+                previous = unique.get(key)
+                if previous is None or (previous.refdes is None and refdes is not None):
+                    unique[key] = _NetAnchor(float(x), float(y), net.name, refdes, pin)
+        self._grid: dict[tuple[int, int], list[_NetAnchor]] = {}
+        for anchor in unique.values():
+            cell = (math.floor(anchor.x / self.CELL_MM), math.floor(anchor.y / self.CELL_MM))
+            self._grid.setdefault(cell, []).append(anchor)
+
+    def nearest(
+        self,
+        x: float,
+        y: float,
+        tolerance: float,
+    ) -> tuple[float, str, str | None, str | None] | None:
+        """Return ``(distance, net, refdes, pin)`` for the closest anchor."""
+
+        if tolerance < 0.0:
+            return None
+        reach = math.ceil(tolerance / self.CELL_MM) if tolerance > 0.0 else 0
+        center_x = math.floor(x / self.CELL_MM)
+        center_y = math.floor(y / self.CELL_MM)
+        best: tuple[float, str, str | None, str | None] | None = None
+        for cell_x in range(center_x - reach, center_x + reach + 1):
+            for cell_y in range(center_y - reach, center_y + reach + 1):
+                for anchor in self._grid.get((cell_x, cell_y), ()):
+                    distance = _distance(x, y, anchor.x, anchor.y)
+                    if distance > tolerance:
+                        continue
+                    if best is None or distance < best[0]:
+                        best = (distance, anchor.net, anchor.refdes, anchor.pin)
+        return best
+
+
+#: Small LRU of anchor indexes keyed by board identity.  The board is kept in
+#: the value so a recycled ``id()`` cannot serve a stale index.
+_ANCHOR_INDEX_CACHE: OrderedDict[int, tuple[Board, _NetAnchorIndex]] = OrderedDict()
+_ANCHOR_INDEX_CACHE_SIZE = 4
+
+
+def _anchor_index(board: Board) -> _NetAnchorIndex:
+    """Return the cached spatial index of *board*'s net anchors."""
+
+    key = id(board)
+    entry = _ANCHOR_INDEX_CACHE.get(key)
+    if entry is not None and entry[0] is board:
+        _ANCHOR_INDEX_CACHE.move_to_end(key)
+        return entry[1]
+    index = _NetAnchorIndex(board)
+    _ANCHOR_INDEX_CACHE[key] = (board, index)
+    _ANCHOR_INDEX_CACHE.move_to_end(key)
+    while len(_ANCHOR_INDEX_CACHE) > _ANCHOR_INDEX_CACHE_SIZE:
+        _ANCHOR_INDEX_CACHE.popitem(last=False)
+    return index
+
+
 def _nearest_net_anchor(
     board: Board,
     x: float,
@@ -178,14 +264,7 @@ def _nearest_net_anchor(
 ) -> tuple[str | None, str | None, str | None]:
     """Return ``(net, refdes, pin)`` of the closest netlist anchor within tolerance."""
 
-    best: tuple[float, str, str | None, str | None] | None = None
-    for net in board.nets:
-        if net.is_none:
-            continue
-        for anchor_x, anchor_y, refdes, pin in _anchor_entries(board, net):
-            distance = _distance(x, y, anchor_x, anchor_y)
-            if distance <= tolerance and (best is None or distance < best[0]):
-                best = (distance, net.name, refdes, pin)
+    best = _anchor_index(board).nearest(x, y, tolerance)
     if best is None:
         return None, None, None
     return best[1], best[2], best[3]
@@ -198,15 +277,12 @@ def _infer_net_from_endpoints(
 ) -> str | None:
     """Bind a trace to the net whose anchor is closest to either endpoint."""
 
+    index = _anchor_index(board)
     best: tuple[float, str] | None = None
-    for net in board.nets:
-        if net.is_none:
-            continue
-        for anchor_x, anchor_y, _refdes, _pin in _anchor_entries(board, net):
-            for x, y in endpoints:
-                distance = _distance(x, y, anchor_x, anchor_y)
-                if distance <= tolerance and (best is None or distance < best[0]):
-                    best = (distance, net.name)
+    for x, y in endpoints:
+        nearest = index.nearest(x, y, tolerance)
+        if nearest is not None and (best is None or nearest[0] < best[0]):
+            best = (nearest[0], nearest[1])
     return best[1] if best is not None else None
 
 
@@ -223,8 +299,15 @@ def _infer_surface_net(
     """
 
     votes: Counter[str] = Counter()
+    xmin, ymin, xmax, ymax = shape.bbox
+
+    def inside(x: float, y: float) -> bool:
+        # Bounding-box reject first: polygon containment is O(vertices) and a
+        # large plane covers thousands of vias/pads on a real board.
+        return xmin <= x <= xmax and ymin <= y <= ymax and shape.contains(x, y)
+
     for via in board.vias:
-        if not shape.contains(via.x, via.y):
+        if not inside(via.x, via.y):
             continue
         net = via.net or _nearest_net_anchor(board, via.x, via.y, tolerance)[0]
         if net:
@@ -233,7 +316,7 @@ def _infer_surface_net(
     copper_layer = board.copper_layer(layer_name)
     if copper_layer is not None:
         for pad in copper_layer.pads:
-            if not shape.contains(pad.position.x, pad.position.y):
+            if not inside(pad.position.x, pad.position.y):
                 continue
             net = _nearest_net_anchor(board, pad.position.x, pad.position.y, tolerance)[0]
             if net:

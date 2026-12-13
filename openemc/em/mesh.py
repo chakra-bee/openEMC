@@ -56,6 +56,13 @@ class MeshOptions:
         estimate.
     refine_traces, refine_vias, refine_pads, refine_surfaces:
         Add mandatory lines at the corresponding copper features.
+    refine_thin_features:
+        Add mandatory x/y lines at both edges of features thinner than a base
+        cell.  On a dense real board this turns thousands of pads/traces into
+        thousands of near-coincident grid lines (and a sub-micron timestep);
+        coarse board-level runs disable it and let openEMS rasterise the
+        sub-cell copper onto the base grid.  Port footprints are always
+        resolved exactly.
     """
 
     cell_size_mm: float = DEFAULT_CELL_SIZE_MM
@@ -64,6 +71,7 @@ class MeshOptions:
     refine_vias: bool = True
     refine_pads: bool = False
     refine_surfaces: bool = False
+    refine_thin_features: bool = True
 
     def __post_init__(self) -> None:
         if self.cell_size_mm <= 0.0:
@@ -196,13 +204,15 @@ def _polygon_fixed_lines(
     thin_x = width < cell_size
     thin_y = height < cell_size
     if thin_x:
-        x_fixed.extend([xmin, xmax])
-        forbidden.append(("x", (xmin, xmax)))
+        if options.refine_thin_features:
+            x_fixed.extend([xmin, xmax])
+            forbidden.append(("x", (xmin, xmax)))
     elif options.refine_surfaces:
         x_fixed.extend([xmin, xmax])
     if thin_y:
-        y_fixed.extend([ymin, ymax])
-        forbidden.append(("y", (ymin, ymax)))
+        if options.refine_thin_features:
+            y_fixed.extend([ymin, ymax])
+            forbidden.append(("y", (ymin, ymax)))
     elif options.refine_surfaces:
         y_fixed.extend([ymin, ymax])
 

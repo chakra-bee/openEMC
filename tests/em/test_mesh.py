@@ -74,6 +74,39 @@ def test_thin_trace_is_one_cell_and_not_split_by_base_grid() -> None:
     assert 1.0 in [round(value, 6) for value in plan.z_mm]
 
 
+def test_thin_feature_refinement_can_be_disabled_for_dense_boards() -> None:
+    trace = MetalPolygon(
+        name="CU_F.CU",
+        points_mm=((0.0, 4.9), (10.0, 4.9), (10.0, 5.1), (0.0, 5.1)),
+        z_mm=1.0,
+    )
+    plan = mesh_for(
+        _empty_spec(polygons=(trace,)),
+        options=MeshOptions(cell_size_mm=1.0, refine_thin_features=False),
+    )
+    # No mandatory y lines at the 0.2 mm ribbon edges: the base grid stays
+    # uniform and openEMS rasterises the sub-cell copper itself.
+    assert len(plan.y_mm) == 11
+    assert plan.stats.min_dy_mm == pytest.approx(1.0)
+    # A port footprint is still resolved exactly.
+    port = Port(
+        number=1,
+        name="P1",
+        kind="excite",
+        start_mm=(3.9, 4.9, 1.0),
+        stop_mm=(4.1, 5.1, 0.0),
+    )
+    plan = mesh_for(
+        _empty_spec(polygons=(trace,)),
+        (port,),
+        options=MeshOptions(cell_size_mm=1.0, refine_thin_features=False),
+    )
+    for expected in (3.9, 4.1):
+        assert expected in [round(value, 6) for value in plan.x_mm]
+    for expected in (4.9, 5.1):
+        assert expected in [round(value, 6) for value in plan.y_mm]
+
+
 def test_port_footprint_lines_are_exact() -> None:
     port = Port(
         number=1,

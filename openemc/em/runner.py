@@ -163,6 +163,13 @@ class RunOptions:
         ``cell_size_mm/20``.
     metal_model:
         ``"pec"`` (default) or ``"copper"`` (reserved; currently PEC).
+    refine_thin_features:
+        Refine the mesh at both edges of copper features thinner than a base
+        cell.  Disable on dense real boards, where thousands of sub-cell
+        pads/traces otherwise create a sub-micron timestep.  Port footprints
+        are always exact.
+    refine_vias:
+        Add mandatory mesh lines at via cylinder edges.
     """
 
     cell_size_mm: float = DEFAULT_CELL_SIZE_MM
@@ -184,6 +191,8 @@ class RunOptions:
     min_feature_mm: float = DEFAULT_MIN_FEATURE_MM
     min_cell_mm: float | None = None
     metal_model: str = "pec"
+    refine_thin_features: bool = True
+    refine_vias: bool = True
 
     def __post_init__(self) -> None:
         if self.cell_size_mm <= 0.0:
@@ -563,6 +572,8 @@ def _build_mesh(
     mesh_options = MeshOptions(
         cell_size_mm=options.effective_cell_mm,
         min_cell_mm=options.resolved_min_cell_mm,
+        refine_vias=options.refine_vias,
+        refine_thin_features=options.refine_thin_features,
     )
     return mesh_for(
         spec,

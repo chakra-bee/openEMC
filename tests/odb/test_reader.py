@@ -70,6 +70,41 @@ def test_synthetic_job_is_fully_normalized(job) -> None:
     assert via.net == "GND"
 
 
+def test_component_pins_follow_eda_net_order_not_cadnet_serial(job) -> None:
+    """KiCad lists extra nets in eda/data; TOP indices use that order."""
+
+    files = _default_files()
+    files["steps/pcb/eda/data"] = (
+        "UNITS=MM\n"
+        "NET $NONE$\n"
+        "NET PWR\n"
+        "NET GND\n"
+        "NET SIG\n"
+        "PKG TESTPKG 2.0 -1 -1 1 1;\n"
+        "PIN 1 S -1 0 0 E S\n"
+        "PIN 2 S 1 0 0 E S\n"
+    )
+    files["steps/pcb/netlists/cadnet/netlist"] = (
+        "UNITS=MM\nH optimize n staggered n\n$1 GND\n$2 SIG\n"
+        "1 0.3 2 2 B e c staggered 0 0 0 v\n"
+        "2 0 2 2 T 1.2 1.2 e s\n"
+    )
+    files["steps/pcb/layers/comp_+_top/components"] = (
+        "UNITS=MM\n"
+        "CMP 0 5 5 90 N R1 TESTPKG\n"
+        "TOP 1 4 5 90 N 2 0 1\n"
+        "TOP 2 6 5 90 N 3 0 2\n"
+    )
+    path = write_job(job.parent / "remap", files=files)
+    board = load(path)
+
+    assert board.nets[0].name == "GND"
+    assert board.nets[0].pin_names == ["R1-1"]
+    assert board.nets[1].name == "SIG"
+    assert board.nets[1].pin_names == ["R1-2"]
+    assert any("remapped 2 component pin" in warning for warning in board.warnings)
+
+
 def test_reader_accepts_str_and_path_and_step_selection(job) -> None:
     assert load(str(job)).step == "PCB"
     assert load(job, step="pcb").step == "PCB"
