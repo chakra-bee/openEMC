@@ -1,8 +1,9 @@
 # openEMC — Licensing
 
-> **Status:** research + recommendation. The project license is still *undecided*
-> (see `pyproject.toml` and `docs/INITIAL_PLAN.md` §6). This document exists so
-> the decision can be made deliberately, before the first external contribution.
+> **Status:** adopted. **MIT** (Dec 2026) — implemented in `LICENSE`,
+> `THIRD_PARTY_NOTICES.md`, and `pyproject.toml` (`license = "MIT"`); enforced by
+> `tests/test_license_boundary.py`. This document remains the analysis and
+> compliance reference behind that decision.
 >
 > **Verified:** 2026-12-13, against the packages installed in `venv/` (authoritative
 > local copy of each dependency's license) and against the upstream project pages

@@ -112,6 +112,11 @@ ODB++ ──► geometry/stackup builder ──► openEMS (FDTD full-wave, 3D)
 
 ## 6. Licensing note
 
-Project code license is intentionally **not fixed yet** — must be decided before
-first external contribution (candidate: MIT/BSD; note GPL implications if code is
-ever borrowed from the GPLv3 ODB++ parser — we plan to write our own parser).
+**Decision (Dec 2026): MIT.** openEMC is licensed under the MIT License (see
+`LICENSE`), following the analysis in `docs/licensing.md`. Third-party notices
+are in `THIRD_PARTY_NOTICES.md`. Three invariants keep MIT viable: (1) never
+import `openEMS`/`CSXCAD` in-process — they stay separate subprocesses in their
+own venv; (2) never copy GPL code into `openemc/`; (3) never bundle GPL binaries
+(openEMS, ngspice, KiCad) into an MIT-only distribution — ship them as separate
+aggregate downloads and label them. The process boundary is enforced by
+`tests/test_license_boundary.py`.

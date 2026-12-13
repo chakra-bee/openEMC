@@ -8,8 +8,8 @@ version = "0.0.1"
 description = "Open-source ESD/EMC cross-simulation: ODB++ PCBs simulated with openEMS (FDTD) and ngspice (transient circuit)"
 readme = "README.md"
 requires-python = ">=3.12"
-# NOTE: license intentionally undecided yet (see docs/INITIAL_PLAN.md §6);
-# add the `license` field + LICENSE file before first external contribution.
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "openEMC contributors" }]
 keywords = ["pcb", "esd", "emc", "openems", "ngspice", "fdtd", "odb++"]
 classifiers = [
