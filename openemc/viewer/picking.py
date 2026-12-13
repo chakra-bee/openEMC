@@ -32,6 +32,22 @@ from openemc.odb.model import Board
 
 _LOGGER = logging.getLogger(__name__)
 
+
+def _qtwidgets() -> Any | None:
+    """Return :mod:`PySide6.QtWidgets`, or ``None`` when Qt is unavailable.
+
+    ``picking.py`` is a Qt module (it already imports ``QtCore`` at module
+    level), but the helper keeps the widget-class check lazy and defensive so
+    pure region tests and headless code paths can reuse the module.
+    """
+
+    try:
+        from PySide6 import QtWidgets
+    except Exception:  # noqa: BLE001 - Qt widgets are an optional runtime detail
+        return None
+    return QtWidgets
+
+
 #: Marker colour for an injection (source) region.
 INJECTION_COLOR = (0.90, 0.20, 0.20)
 #: Marker colour for a probe/observation region.
@@ -233,7 +249,18 @@ class RegionCollection:
 
 
 class RegionPicker(QtCore.QObject):
-    """Translate PyVista point picks into named, snapped regions.
+    """Translate board clicks into named, snapped regions.
+
+    Two picking backends, chosen automatically in :meth:`attach`:
+
+    * **Qt event filter** (preferred for real interactive widgets): left
+      clicks on the render widget are converted to board coordinates by
+      intersecting the click ray with the board plane.  This path is immune
+      to the device-pixel-ratio mismatches that occur under Qt fractional
+      scaling (XWayland), where VTK's own picker can silently pick in a
+      different coordinate space than the events are delivered in.
+    * **PyVista point picking** (fallback for non-Qt plotters): delegates to
+      ``Plotter.enable_point_picking``.
 
     Signals
     -------
@@ -256,6 +283,10 @@ class RegionPicker(QtCore.QObject):
     regions_cleared = QtCore.Signal()
     regions_changed = QtCore.Signal()
 
+    #: Maximum press→release travel (pixels) still treated as a click pick
+    #: rather than a camera gesture.
+    CLICK_TRAVEL_PX = 4.0
+
     def __init__(
         self,
         board: Board,
@@ -268,6 +299,7 @@ class RegionPicker(QtCore.QObject):
         net_tolerance: float = 1.0,
         radius: float = 0.5,
         interactive: bool = True,
+        pick_plane_z: float = 0.0,
         parent: QtCore.QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -283,8 +315,13 @@ class RegionPicker(QtCore.QObject):
         )
         self.plotter = plotter
         self.interactive = interactive
+        #: Board-plane z used by the Qt click ray (board midplane by default).
+        self.pick_plane_z = float(pick_plane_z)
         self._markers: dict[str, list[str]] = {}
         self._picking_enabled = False
+        self._qt_filter_installed = False
+        self._press_pos: tuple[float, float] | None = None
+        self._press_button: QtCore.Qt.MouseButton | None = None
         if plotter is not None:
             self.attach(plotter)
 
@@ -303,16 +340,25 @@ class RegionPicker(QtCore.QObject):
         return self.collection.threshold
 
     def attach(self, plotter: Any, *, left_clicking: bool = True) -> None:
-        """Enable point picking on *plotter* and draw markers there.
+        """Enable click picking on *plotter* and draw markers there.
 
         *plotter* may be a real :class:`pyvista.Plotter`/:class:`pyvistaqt.QtInteractor`
         or any object implementing the small marker subset used below.  When
         :attr:`interactive` is ``False`` the plotter is only used for markers.
+
+        When *plotter* is a Qt widget, the Qt event-filter backend is used
+        (see the class docstring); otherwise this falls back to PyVista's
+        ``enable_point_picking``.
         """
 
         self.plotter = plotter
         if not self.interactive:
             return
+
+        if self._attach_qt_filter(plotter):
+            self._picking_enabled = True
+            return
+
         enable = getattr(plotter, "enable_point_picking", None)
         if not callable(enable):
             return
@@ -330,9 +376,30 @@ class RegionPicker(QtCore.QObject):
             return
         self._picking_enabled = True
 
+    def _attach_qt_filter(self, plotter: Any) -> bool:
+        """Install the Qt event-filter backend on a QWidget *plotter*.
+
+        Returns ``True`` when the filter was installed.
+        """
+
+        QtWidgets = _qtwidgets()
+        if QtWidgets is None or not isinstance(plotter, QtWidgets.QWidget):
+            return False
+        if not hasattr(plotter, "renderer") or not hasattr(plotter, "render_window"):
+            return False
+        plotter.installEventFilter(self)
+        self._qt_filter_installed = True
+        return True
+
     def detach(self) -> None:
         """Disable picking and forget the plotter (markers are left alone)."""
 
+        if self._qt_filter_installed and self.plotter is not None:
+            try:
+                self.plotter.removeEventFilter(self)
+            except Exception as exc:  # noqa: BLE001 - best-effort teardown
+                _LOGGER.debug("could not remove the pick event filter: %s", exc)
+        self._qt_filter_installed = False
         if self.plotter is not None and self._picking_enabled:
             disable = getattr(self.plotter, "disable_picking", None)
             if callable(disable):
@@ -342,6 +409,103 @@ class RegionPicker(QtCore.QObject):
                     _LOGGER.debug("could not disable point picking: %s", exc)
         self._picking_enabled = False
         self.plotter = None
+
+    # -- Qt event filter backend -----------------------------------------
+
+    def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        """Intercept quick left clicks on the render widget (Qt backend)."""
+
+        if obj is not self.plotter or not self._qt_filter_installed:
+            return False
+        etype = event.type()
+        if etype == QtCore.QEvent.Type.MouseButtonPress:
+            if event.button() == QtCore.Qt.MouseButton.LeftButton:
+                self._press_pos = (event.position().x(), event.position().y())
+                self._press_button = event.button()
+            else:
+                self._press_pos = None
+            return False
+        if etype == QtCore.QEvent.Type.MouseButtonRelease:
+            if event.button() == QtCore.Qt.MouseButton.LeftButton and self._press_pos is not None:
+                travel = (
+                    (event.position().x() - self._press_pos[0]) ** 2
+                    + (event.position().y() - self._press_pos[1]) ** 2
+                ) ** 0.5
+                if travel <= self.CLICK_TRAVEL_PX:
+                    self._pick_from_widget(event.position().x(), event.position().y())
+            self._press_pos = None
+            return False
+        if etype == QtCore.QEvent.Type.MouseButtonDblClick:
+            self._press_pos = None
+            return False
+        return False
+
+    def _pick_from_widget(self, qx: float, qy: float) -> None:
+        """Convert a Qt widget click into board coordinates and snap it.
+
+        The click position is mapped through the renderer's display→world
+        transform (focal-plane point), turned into a ray from the camera,
+        and intersected with the board plane at :attr:`pick_plane_z`.  All
+        quantities are normalized fractions, so the result is independent of
+        the widget's device pixel ratio.
+        """
+
+        plotter = self.plotter
+        if plotter is None:
+            return
+        try:
+            point = self._qt_click_to_board(float(qx), float(qy))
+        except Exception as exc:  # noqa: BLE001 - report, never crash the UI
+            message = f"click could not be mapped to the board: {exc}"
+            warnings.warn(f"pick ignored: {message}", UserWarning, stacklevel=2)
+            self.pick_failed.emit(float("nan"), float("nan"), message)
+            return
+        if point is None:
+            message = "click is too oblique to map onto the board plane"
+            warnings.warn(f"pick ignored: {message}", UserWarning, stacklevel=2)
+            self.pick_failed.emit(float("nan"), float("nan"), message)
+            return
+        self.handle_pick(point[0], point[1])
+
+    def _qt_click_to_board(self, qx: float, qy: float) -> tuple[float, float] | None:
+        """Return the board-plane ``(x, y)`` (mm) under a Qt widget click."""
+
+        renderer = self.plotter.renderer
+        widget = self.plotter
+        width, height = float(widget.width()), float(widget.height())
+        if width <= 0.0 or height <= 0.0:
+            return None
+        fx = float(qx) / width
+        fy = float(qy) / height
+
+        size = renderer.GetSize()
+        if float(size[0]) <= 0.0 or float(size[1]) <= 0.0:
+            return None
+        display = (fx * float(size[0]), (1.0 - fy) * float(size[1]), 0.0)
+        renderer.SetDisplayPoint(*display)
+        renderer.DisplayToWorld()
+        wp = renderer.GetWorldPoint()
+        focal = np.asarray(wp[:3], dtype=float)
+        if float(wp[3]) == 0.0 or not np.all(np.isfinite(focal)):
+            return None
+
+        camera = renderer.GetActiveCamera()
+        origin = np.asarray(camera.GetPosition(), dtype=float)
+        direction = focal - origin
+        norm = float(np.linalg.norm(direction))
+        if norm <= 0.0:
+            return None
+        direction = direction / norm
+
+        dz = direction[2]
+        if abs(dz) < 1e-9:
+            return None
+        travel = (self.pick_plane_z - origin[2]) / dz
+        if travel <= 0.0:
+            # The ray leaves the board plane instead of entering it.
+            return None
+        hit = origin + travel * direction
+        return float(hit[0]), float(hit[1])
 
     def handle_pick(
         self,
