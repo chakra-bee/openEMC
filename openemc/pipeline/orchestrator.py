@@ -8,8 +8,12 @@ every stage as a small, separately cached step:
 2. **stackup** -- build the z-aware :class:`~openemc.board.stackup.Stackup`,
 3. **regions** -- reconstruct/snap the scenario's picked regions,
 4. **ports** -- map regions to lumped openEMS ports,
-5. **em** -- run :class:`openemc.em.runner.Runner`,
-6. **analysis** -- spectra and domain metrics.
+5. **em** -- run :class:`openemc.em.runner.Runner` (twice for ``esd_bounce``:
+   port 1 driven, then port 2 driven, so a full 2-port board model exists),
+6. **spice** -- ``esd_bounce`` only: vector-fit the 2-port data and run the
+   IEC 61000-4-2 gun through ngspice (see :mod:`openemc.pipeline.spice_stage`),
+7. **analysis** -- spectra, coupling metrics and (for ``esd_bounce``) ground
+   bounce/rebound metrics.
 
 Caching
 -------
@@ -34,9 +38,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +57,9 @@ from openemc.config import OpenEMCConfig
 from openemc.em.results import EmResult
 from openemc.em.runner import RunOptions
 from openemc.odb.model import Board
+from openemc.pipeline import spice_stage
 from openemc.pipeline.scenario import Scenario
+from openemc.spice import SpiceResult
 
 #: Progress callback: ``callback(stage, progress_fraction_or_None, message)``.
 ProgressCallback = Callable[[str, float | None, str], None]
@@ -60,8 +67,8 @@ ProgressCallback = Callable[[str, float | None, str], None]
 #: Default pick-to-copper tolerance when a scenario region is re-snapped, mm.
 DEFAULT_SNAP_TOLERANCE_MM = 1.0
 
-#: Stage names, in execution order.
-STAGES = ("import", "stackup", "regions", "ports", "em", "analysis")
+#: Stage names, in execution order.  ``spice`` runs only for ``esd_bounce``.
+STAGES = ("import", "stackup", "regions", "ports", "em", "spice", "analysis")
 
 #: Directory below the config scratch root used for the on-disk EM cache.
 CACHE_DIR_NAME = "openemc_cache"
@@ -94,18 +101,30 @@ class RunResult:
     scenario:
         The request that produced this result.
     em_result:
-        Time/frequency-domain port data from the FDTD stage.
+        Time/frequency-domain port data from the FDTD stage (the forward run,
+        port 1 driven).
     metrics:
         JSON-friendly analysis dictionary (coupling ratio, peaks, rise times,
-        spectral peaks, ...).  Times are seconds, voltages volts.
+        spectral peaks, bounce/rebound, ...).  Times are seconds, voltages
+        volts.
     artifacts:
-        Named output locations (``scenario.json``, ``em``, runner scratch dir).
+        Named output locations (``scenario.json``, ``em``, runner scratch dir,
+        SPICE deck/subcircuit/Touchstone artifacts).
     log:
         Human-readable stage log lines.
     stage_times_s:
         Wall-clock duration per stage in seconds.
     wall_time_s:
         Total orchestration wall-clock time in seconds.
+    em_result_reverse:
+        Second FDTD result (port 2 driven) for ``esd_bounce``; ``None`` for
+        ``signaling``.
+    spice_result:
+        Parsed ngspice waveforms for ``esd_bounce``; ``None`` otherwise.
+    spice_deck_text, spice_subcircuit_text, spice_touchstone_text:
+        Text artifacts from the SPICE stage (empty when it did not run).
+    spice_metadata:
+        JSON-friendly SPICE provenance (gun parameters, fit diagnostics).
     """
 
     scenario: Scenario
@@ -115,17 +134,48 @@ class RunResult:
     log: list[str] = field(default_factory=list)
     stage_times_s: dict[str, float] = field(default_factory=dict)
     wall_time_s: float = 0.0
+    em_result_reverse: EmResult | None = None
+    spice_result: SpiceResult | None = None
+    spice_deck_text: str = ""
+    spice_subcircuit_text: str = ""
+    spice_touchstone_text: str = ""
+    spice_metadata: dict[str, Any] = field(default_factory=dict)
 
     # -- reporting -------------------------------------------------------
     def summary_text(self) -> str:
-        """Return a one-line metric summary (coupling, probe peak, delay)."""
+        """Return a one-line metric summary (workflow aware)."""
 
+        bounce = self.metrics.get("bounce_peak_v")
+        if isinstance(bounce, (int, float)):
+            rebound = self.metrics.get("rebound_v")
+            gun = self.metrics.get("gun_voltage_v")
+            bounce_time = self.metrics.get("bounce_peak_time_s")
+            parts = [f"bounce peak={float(bounce):.3e} V"]
+            if isinstance(bounce_time, (int, float)):
+                parts[0] += f" @ {float(bounce_time) * 1e9:.2f} ns"
+            if isinstance(rebound, (int, float)):
+                parts.append(f"rebound={float(rebound):.3e} V")
+            if isinstance(gun, (int, float)):
+                parts.append(f"gun={float(gun) / 1e3:.1f} kV")
+            return ", ".join(parts) + "; " + metrics_summary(self.metrics)
         return metrics_summary(self.metrics)
+
+    def spice_waveform(
+        self,
+        node: str = spice_stage.DEFAULT_PROBE_NODE,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Return ``(time_s, probe_voltage_v)`` from the SPICE stage, if any."""
+
+        if self.spice_result is None:
+            return None
+        time = np.asarray(self.spice_result.time_s, dtype=float)
+        voltage = np.asarray(self.spice_result.voltage(node), dtype=float)
+        return time, voltage
 
     def summary(self) -> dict[str, Any]:
         """Return a JSON-friendly run summary (without the sample arrays)."""
 
-        return {
+        document: dict[str, Any] = {
             "scenario": self.scenario.name,
             "board": self.scenario.board,
             "workflow": self.scenario.workflow,
@@ -136,16 +186,32 @@ class RunResult:
             "artifacts": dict(self.artifacts),
             "log": list(self.log),
         }
+        if self.spice_result is not None:
+            document["spice"] = {
+                "wall_time_s": float(self.spice_result.wall_time_s),
+                "duration_s": float(self.spice_result.duration_s),
+                "plotname": self.spice_result.plotname,
+                "vectors": sorted(self.spice_result.variables),
+                "metadata": _jsonable(self.spice_metadata),
+            }
+        return document
 
     # -- persistence -----------------------------------------------------
     def save(self, directory: str | Path) -> Path:
-        """Write scenario, EM arrays and analysis summary; return the directory.
+        """Write scenario, EM/SPICE arrays and analysis summary.
 
         Layout::
 
             <directory>/scenario.json
             <directory>/em/em_result.npz
             <directory>/em/result.json
+            <directory>/em_reverse/...        # esd_bounce only
+            <directory>/spice/deck.cir        # esd_bounce only
+            <directory>/spice/OPENEMC_BOARD.sp
+            <directory>/spice/board.s2p
+            <directory>/spice/spice_result.npz
+            <directory>/spice/spice_result.json
+            <directory>/spice/raw/*.vraw
             <directory>/run_result.json
         """
 
@@ -156,12 +222,28 @@ class RunResult:
         artifacts = dict(self.artifacts)
         artifacts["scenario"] = scenario_name
         artifacts["em"] = em_dir.name
+        if self.em_result_reverse is not None:
+            reverse_dir = self.em_result_reverse.save(target / "em_reverse")
+            artifacts["em_reverse"] = reverse_dir.name
+        if self.spice_result is not None:
+            spice_dir = target / "spice"
+            _save_spice_result(
+                self.spice_result,
+                spice_dir,
+                deck_text=self.spice_deck_text,
+                subcircuit_text=self.spice_subcircuit_text,
+                touchstone_text=self.spice_touchstone_text,
+            )
+            artifacts["spice"] = spice_dir.name
+            if self.spice_touchstone_text:
+                artifacts["touchstone"] = f"{spice_dir.name}/board.s2p"
         document = {
             "wall_time_s": self.wall_time_s,
             "stage_times_s": dict(self.stage_times_s),
             "metrics": _jsonable(self.metrics),
             "artifacts": artifacts,
             "log": list(self.log),
+            "spice_metadata": _jsonable(self.spice_metadata),
         }
         (target / "run_result.json").write_text(
             json.dumps(document, indent=2) + "\n", encoding="utf-8"
@@ -177,23 +259,55 @@ class RunResult:
         if not summary_path.is_file():
             raise FileNotFoundError(f"{root} does not contain run_result.json")
         document = json.loads(summary_path.read_text(encoding="utf-8"))
+        stored_artifacts = document.get("artifacts", {})
         scenario = Scenario.load(
-            root / str(document.get("artifacts", {}).get("scenario", "scenario.json"))
+            root / str(stored_artifacts.get("scenario", "scenario.json"))
         )
-        em_dir = root / str(document.get("artifacts", {}).get("em", "em"))
+        em_dir = root / str(stored_artifacts.get("em", "em"))
         em_result = EmResult.load(em_dir)
+
+        em_result_reverse: EmResult | None = None
+        reverse_name = stored_artifacts.get("em_reverse")
+        reverse_dir = root / str(reverse_name) if reverse_name else root / "em_reverse"
+        try:
+            if (reverse_dir / "em_result.npz").is_file():
+                em_result_reverse = EmResult.load(reverse_dir)
+        except (FileNotFoundError, KeyError, ValueError):
+            em_result_reverse = None
+
+        spice_result: SpiceResult | None = None
+        spice_deck_text = ""
+        spice_subcircuit_text = ""
+        spice_touchstone_text = ""
+        spice_name = stored_artifacts.get("spice")
+        spice_dir = root / str(spice_name) if spice_name else root / "spice"
+        loaded = _load_spice_result(spice_dir)
+        if loaded is not None:
+            (
+                spice_result,
+                spice_deck_text,
+                spice_subcircuit_text,
+                spice_touchstone_text,
+            ) = loaded
+
         return cls(
             scenario=scenario,
             em_result=em_result,
             metrics=dict(document.get("metrics", {})),
             artifacts={
-                str(key): str(value) for key, value in document.get("artifacts", {}).items()
+                str(key): str(value) for key, value in stored_artifacts.items()
             },
             log=[str(line) for line in document.get("log", [])],
             stage_times_s={
                 str(key): float(value) for key, value in document.get("stage_times_s", {}).items()
             },
             wall_time_s=float(document.get("wall_time_s", 0.0)),
+            em_result_reverse=em_result_reverse,
+            spice_result=spice_result,
+            spice_deck_text=spice_deck_text,
+            spice_subcircuit_text=spice_subcircuit_text,
+            spice_touchstone_text=spice_touchstone_text,
+            spice_metadata=dict(document.get("spice_metadata", {})),
         )
 
 
@@ -209,6 +323,101 @@ def _jsonable(value: Any) -> Any:
     if isinstance(value, np.generic):
         return value.item()
     return value
+
+
+def _save_spice_result(
+    result: SpiceResult,
+    directory: Path,
+    *,
+    deck_text: str = "",
+    subcircuit_text: str = "",
+    touchstone_text: str = "",
+) -> None:
+    """Write a :class:`SpiceResult` and its text artifacts below *directory*."""
+
+    directory.mkdir(parents=True, exist_ok=True)
+    if deck_text:
+        (directory / "deck.cir").write_text(deck_text, encoding="utf-8")
+    if subcircuit_text:
+        (directory / "OPENEMC_BOARD.sp").write_text(subcircuit_text, encoding="utf-8")
+    if touchstone_text:
+        (directory / "board.s2p").write_text(touchstone_text, encoding="utf-8")
+
+    variables = list(result.variables)
+    arrays: dict[str, np.ndarray] = {"time_s": np.asarray(result.time_s)}
+    for index, name in enumerate(variables):
+        arrays[f"var{index}"] = np.asarray(result.variables[name])
+    np.savez_compressed(directory / "spice_result.npz", **arrays)
+
+    raw_files: list[str] = []
+    raw_dir = directory / "raw"
+    for raw_path in result.raw_paths:
+        source = Path(raw_path)
+        if not source.is_file():
+            continue
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, raw_dir / source.name)
+        raw_files.append(source.name)
+
+    document = {
+        "plotname": result.plotname,
+        "scale_name": result.scale_name,
+        "wall_time_s": float(result.wall_time_s),
+        "returncode": int(result.returncode),
+        "log_tail": result.log_tail,
+        "metadata": _jsonable(result.metadata),
+        "variables": variables,
+        "raw_files": raw_files,
+    }
+    (directory / "spice_result.json").write_text(
+        json.dumps(document, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def _load_spice_result(
+    directory: Path,
+) -> tuple[SpiceResult, str, str, str] | None:
+    """Load a :class:`SpiceResult` written by :func:`_save_spice_result`."""
+
+    summary_path = directory / "spice_result.json"
+    npz_path = directory / "spice_result.npz"
+    if not (summary_path.is_file() and npz_path.is_file()):
+        return None
+    document = json.loads(summary_path.read_text(encoding="utf-8"))
+    variable_names = [str(name) for name in document.get("variables", [])]
+    with np.load(npz_path, allow_pickle=False) as data:
+        time_s = np.asarray(data["time_s"])
+        variables = {
+            name: np.asarray(data[f"var{index}"])
+            for index, name in enumerate(variable_names)
+            if f"var{index}" in data
+        }
+    raw_dir = directory / "raw"
+    raw_paths = tuple(sorted(raw_dir.glob("*"))) if raw_dir.is_dir() else ()
+    result = SpiceResult(
+        time_s=time_s,
+        variables=variables,
+        metadata=document.get("metadata", {}),
+        plotname=str(document.get("plotname", "Transient Analysis")),
+        scale_name=str(document.get("scale_name", "time")),
+        raw_paths=raw_paths,
+        log_tail=str(document.get("log_tail", "")),
+        wall_time_s=float(document.get("wall_time_s", 0.0)),
+        returncode=int(document.get("returncode", 0)),
+    )
+    deck_text = _read_optional(directory / "deck.cir")
+    subcircuit_text = _read_optional(directory / "OPENEMC_BOARD.sp")
+    touchstone_text = _read_optional(directory / "board.s2p")
+    return result, deck_text, subcircuit_text, touchstone_text
+
+
+def _read_optional(path: Path) -> str:
+    """Return a text file's content, or an empty string when absent."""
+
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
 
 
 def _canonical(value: Any) -> str:
@@ -237,6 +446,10 @@ class Orchestrator:
         ``run(board, stackup, ports, options) -> EmResult``.  When omitted a
         :class:`openemc.em.runner.Runner` is constructed lazily (so tests can
         monkeypatch ``openemc.em.Runner``).
+    spice_runner:
+        Optional ngspice runner implementing
+        ``run(deck_text, out_dir) -> SpiceResult``.  When omitted an
+        :class:`openemc.spice.runner.Runner` is constructed lazily.
     disk_cache:
         Reuse/write EM results below ``<scratch_dir>/openemc_cache``.
 
@@ -249,10 +462,12 @@ class Orchestrator:
         config: OpenEMCConfig | None = None,
         *,
         runner: Any | None = None,
+        spice_runner: Any | None = None,
         disk_cache: bool = True,
     ) -> None:
         self.config = config or OpenEMCConfig()
         self._runner = runner
+        self._spice_runner = spice_runner
         self.disk_cache = disk_cache
         self.cache_root = Path(self.config.scratch_dir).expanduser() / CACHE_DIR_NAME
         self._boards: dict[tuple[str, int, int], Board] = {}
@@ -270,6 +485,13 @@ class Orchestrator:
             return self._runner
         # Deliberately dynamic: tests and embedders monkeypatch em.Runner.
         return em_module.Runner(config=self.config)
+
+    def _active_spice_runner(self) -> Any:
+        if self._spice_runner is not None:
+            return self._spice_runner
+        from openemc.spice import Runner as SpiceRunner
+
+        return SpiceRunner(config=self.config)
 
     # -- public API ------------------------------------------------------
     def run(
@@ -353,45 +575,48 @@ class Orchestrator:
 
         # 5. EM ----------------------------------------------------------
         options = self._run_options(scenario)
-        em_key = _digest(
+        esd = scenario.workflow == "esd_bounce"
+        em_result, em_result_reverse, em_keys = self._run_em_stage(
+            board,
+            stackup,
+            ports,
+            options,
+            scenario,
             board_key,
-            [port.as_dict() for port in ports],
-            scenario.em,
+            esd=esd,
+            notify=notify,
+            stage_times=stage_times,
         )
-        cached = self._memo.get(("em", em_key))
-        if cached is not None:
-            em_result: EmResult = cached
-            notify("em", 0.90, "Reusing cached EM result")
-        else:
-            em_result = self._load_disk_em(em_key)
-            if em_result is not None:
-                self._memo[("em", em_key)] = em_result
-                notify("em", 0.90, "Loaded cached EM result from disk")
-            else:
-                notify("em", 0.20, "Running openEMS FDTD (this may take a while)")
-                stage_start = time.monotonic()
-                try:
-                    em_result = self._active_runner().run(board, stackup, ports, options)
-                except PipelineError:
-                    raise
-                except Exception as exc:
-                    raise PipelineError("em", f"FDTD run failed: {exc}", cause=exc) from exc
-                stage_times["em"] = time.monotonic() - stage_start
-                self._memo[("em", em_key)] = em_result
-                self._store_disk_em(em_key, em_result)
-                notify(
-                    "em",
-                    0.90,
-                    f"FDTD finished in {stage_times['em']:.2f} s "
-                    f"({len(getattr(em_result, 'ports', ()))} port(s))",
-                )
-        stage_times.setdefault("em", 0.0)
 
-        # 6. analysis ----------------------------------------------------
-        notify("analysis", 0.90, "Computing spectra and metrics")
+        # 6. SPICE -------------------------------------------------------
+        spice_data: spice_stage.SpiceStageResult | None = None
+        if esd:
+            spice_data = self._run_spice_stage(
+                em_result,
+                em_result_reverse,
+                em_keys,
+                scenario,
+                options,
+                notify=notify,
+                stage_times=stage_times,
+            )
+
+        # 7. analysis ----------------------------------------------------
+        notify(
+            "analysis",
+            0.95 if esd else 0.90,
+            "Computing spectra and metrics",
+        )
         stage_start = time.monotonic()
         try:
             metrics = self._analyse(scenario, em_result)
+            if spice_data is not None:
+                metrics.update(
+                    spice_stage.bounce_metrics(
+                        spice_data.result,
+                        gun_voltage_v=spice_data.gun.v0_v,
+                    )
+                )
         except Exception as exc:
             raise PipelineError("analysis", f"analysis failed: {exc}", cause=exc) from exc
         stage_times["analysis"] = time.monotonic() - stage_start
@@ -401,6 +626,15 @@ class Orchestrator:
         scratch = getattr(em_result, "scratch_dir", None)
         if scratch is not None:
             artifacts["em_scratch"] = str(scratch)
+        if em_result_reverse is not None:
+            reverse_scratch = getattr(em_result_reverse, "scratch_dir", None)
+            if reverse_scratch is not None:
+                artifacts["em_reverse_scratch"] = str(reverse_scratch)
+        if spice_data is not None:
+            artifacts["spice_scratch"] = str(spice_data.directory)
+            artifacts["spice_deck"] = str(spice_data.directory / "circuit.cir")
+            artifacts["spice_subcircuit"] = str(spice_data.directory / "OPENEMC_BOARD.sp")
+            artifacts["touchstone"] = str(spice_data.touchstone_path)
 
         result = RunResult(
             scenario=scenario,
@@ -410,11 +644,168 @@ class Orchestrator:
             log=log,
             stage_times_s=stage_times,
             wall_time_s=time.monotonic() - started,
+            em_result_reverse=em_result_reverse,
+            spice_result=spice_data.result if spice_data is not None else None,
+            spice_deck_text=spice_data.deck_text if spice_data is not None else "",
+            spice_subcircuit_text=(
+                spice_data.subcircuit_text if spice_data is not None else ""
+            ),
+            spice_touchstone_text=(
+                spice_data.touchstone_text if spice_data is not None else ""
+            ),
+            spice_metadata=dict(spice_data.metadata) if spice_data is not None else {},
         )
         notify("done", 1.0, f"Completed in {result.wall_time_s:.2f} s")
         return result
 
     # -- stages ----------------------------------------------------------
+    def _run_em_stage(
+        self,
+        board: Board,
+        stackup: Stackup,
+        ports: list[Any],
+        options: RunOptions,
+        scenario: Scenario,
+        board_key: str,
+        *,
+        esd: bool,
+        notify: Callable[[str, float | None, str], None],
+        stage_times: dict[str, float],
+    ) -> tuple[EmResult, EmResult | None, list[str]]:
+        """Run one or two FDTD simulations (two for a 2-port ESD model).
+
+        Each excitation direction is cached independently; the cache key is a
+        digest of the board, the exact port set (including which port is
+        driven) and the EM options.  A SPICE-only option change therefore
+        reuses both FDTD results.
+        """
+
+        plan: list[tuple[list[Any], str, float, float]] = [
+            (ports, "port 1 excitation", 0.20, 0.50 if esd else 0.90)
+        ]
+        if esd:
+            if len(ports) != 2:
+                raise PipelineError(
+                    "em",
+                    "esd_bounce needs exactly two ports (injection + probe) to "
+                    f"build a 2-port board model; got {len(ports)}",
+                )
+            reverse_ports = [
+                replace(ports[0], kind="probe"),
+                replace(ports[1], kind="excite"),
+            ]
+            plan.append((reverse_ports, "port 2 excitation", 0.50, 0.85))
+
+        results: list[EmResult] = []
+        keys: list[str] = []
+        elapsed_total = 0.0
+        for run_ports, label, start_fraction, done_fraction in plan:
+            key = _digest(
+                board_key,
+                [port.as_dict() for port in run_ports],
+                scenario.em,
+            )
+            keys.append(key)
+            cached = self._memo.get(("em", key))
+            if cached is not None:
+                results.append(cached)
+                notify("em", done_fraction, f"Reusing cached EM result ({label})")
+                continue
+            disk = self._load_disk_em(key)
+            if disk is not None:
+                self._memo[("em", key)] = disk
+                results.append(disk)
+                notify(
+                    "em",
+                    done_fraction,
+                    f"Loaded cached EM result from disk ({label})",
+                )
+                continue
+            notify(
+                "em",
+                start_fraction,
+                f"Running openEMS FDTD ({label}); this may take a while",
+            )
+            stage_start = time.monotonic()
+            try:
+                value = self._active_runner().run(
+                    board, stackup, run_ports, options
+                )
+            except PipelineError:
+                raise
+            except Exception as exc:
+                raise PipelineError(
+                    "em", f"FDTD run failed ({label}): {exc}", cause=exc
+                ) from exc
+            elapsed = time.monotonic() - stage_start
+            elapsed_total += elapsed
+            self._memo[("em", key)] = value
+            self._store_disk_em(key, value)
+            results.append(value)
+            notify(
+                "em",
+                done_fraction,
+                f"FDTD finished ({label}) in {elapsed:.2f} s "
+                f"({len(getattr(value, 'ports', ()))} port(s))",
+            )
+
+        stage_times["em"] = elapsed_total
+        if esd:
+            notify("em", 0.88, "2-port FDTD data ready (forward + reverse excitation)")
+            return results[0], results[1], keys
+        return results[0], None, keys
+
+    def _run_spice_stage(
+        self,
+        forward: EmResult,
+        reverse: EmResult | None,
+        em_keys: list[str],
+        scenario: Scenario,
+        options: RunOptions,
+        *,
+        notify: Callable[[str, float | None, str], None],
+        stage_times: dict[str, float],
+    ) -> spice_stage.SpiceStageResult:
+        """Fit the board model and run the ESD gun through ngspice."""
+
+        if reverse is None:
+            raise PipelineError(
+                "spice", "the ESD stage needs both FDTD excitation directions"
+            )
+        spice_key = _digest(
+            em_keys[0], em_keys[1], scenario.spice, scenario.name
+        )
+        cached = self._memo.get(("spice", spice_key))
+        if cached is not None:
+            stage_times["spice"] = 0.0
+            notify("spice", 0.94, "Reusing cached SPICE result")
+            return cached
+
+        directory = self.cache_root / spice_key / "spice"
+        notify("spice", 0.90, "Fitting the board model and running ngspice")
+        stage_start = time.monotonic()
+        try:
+            data = spice_stage.run_esd_stage(
+                (forward, reverse),
+                scenario.spice,
+                runner=self._active_spice_runner(),
+                out_dir=directory,
+                fmax_hz=float(options.fmax_hz),
+                board_name=scenario.name or "board",
+                title=f"openEMC ESD bounce: {scenario.name or 'scenario'}",
+            )
+        except Exception as exc:
+            raise PipelineError("spice", f"SPICE stage failed: {exc}", cause=exc) from exc
+        stage_times["spice"] = time.monotonic() - stage_start
+        self._memo[("spice", spice_key)] = data
+        notify(
+            "spice",
+            0.94,
+            f"ngspice finished in {stage_times['spice']:.2f} s "
+            f"({len(getattr(data.result, 'variables', ()))} vector(s))",
+        )
+        return data
+
     def _import_board(self, path: Path) -> tuple[Board, str]:
         try:
             stat = path.stat()

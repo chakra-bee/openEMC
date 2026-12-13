@@ -21,8 +21,10 @@ Layouts (JSON)::
 
 ``em`` is a sparse override dictionary for
 :class:`openemc.em.runner.RunOptions`: only keys present are overridden, absent
-keys keep the solver defaults.  ``spice`` is an M2 passthrough placeholder
-(source parameters, component values) and is preserved verbatim.
+keys keep the solver defaults.  ``spice`` carries the ``esd_bounce`` gun
+parameters: ``voltage_kv`` (default 4), optional ``capacitance_pf``,
+``resistance_ohm`` and ``inductance_nh`` overrides; unknown keys are ignored
+with a warning.  The ``signaling`` workflow leaves ``spice`` unused.
 
 Coordinates are millimetres, times seconds, frequencies hertz (see the EM
 options documentation for the individual keys).
@@ -83,8 +85,8 @@ class Scenario:
         Sparse :class:`openemc.em.runner.RunOptions` overrides (millimetres,
         hertz, seconds where applicable).
     spice:
-        Sparse M2 SPICE options (source model, component values); preserved
-        but not yet interpreted.
+        Sparse ``esd_bounce`` SPICE options (gun voltage/component overrides);
+        see the module docstring for the recognised keys.
     name, notes:
         Human-readable identification and free-form notes.
     """

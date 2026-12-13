@@ -15,12 +15,22 @@ import numpy as np
 from openemc.config import OpenEMCConfig
 from openemc.em.results import EmResult, PortResult
 from openemc.pipeline import RunResult, Scenario
+from openemc.pipeline.spice_stage import SpiceStageResult, gun_from_options
+from openemc.spice import SpiceResult
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TESTBOARD_ZIP = REPO_ROOT / "examples" / "testboard" / "odb" / "testboard.zip"
 
 #: openEMS interpreter used by the integration test (skip when absent).
 OPENEMS_PYTHON = OpenEMCConfig().resolved_openems_python
+
+#: ngspice executable used by the ESD integration test (skip when absent).
+NGSPICE_BIN = OpenEMCConfig().ngspice_bin
+NGSPICE_AVAILABLE = bool(
+    NGSPICE_BIN is not None
+    and Path(NGSPICE_BIN).is_file()
+    and bool(Path(NGSPICE_BIN).stat().st_mode & 0o111)
+)
 
 
 def make_fake_em_result(
@@ -71,6 +81,63 @@ def make_fake_em_result(
         ),
     )
     return EmResult(ports=ports, metadata={"fake": True}, wall_time_s=0.01)
+
+
+def make_fake_spice_result(
+    *,
+    bounce_peak_v: float = -2.5e-1,
+    bounce_time_s: float = 1.2e-9,
+    rebound_v: float = 2.0e-2,
+    amplitude_decay_s: float = 30.0e-9,
+    duration_s: float = 150.0e-9,
+    samples: int = 1501,
+) -> SpiceResult:
+    """Build a synthetic ngspice bounce waveform (seconds, volts).
+
+    The probe voltage is a fast negative Gaussian trough followed by a slow
+    positive relaxation, matching the M2 ground-bounce shape.
+    """
+
+    time = np.linspace(0.0, duration_s, samples)
+    trough = bounce_peak_v * np.exp(-(((time - bounce_time_s) / 0.35e-9) ** 2))
+    relaxation = rebound_v * np.exp(-time / amplitude_decay_s)
+    voltage = trough + relaxation
+    return SpiceResult(
+        time_s=time,
+        variables={
+            "v(prb)": voltage,
+            "v(inj)": relaxation,
+            "i(vgsense)": np.zeros_like(time),
+        },
+        metadata={"fake": True},
+        plotname="Transient Analysis",
+        scale_name="time",
+        wall_time_s=0.02,
+    )
+
+
+def make_fake_spice_stage_result(
+    options: dict | None = None,
+    *,
+    directory: Path | None = None,
+) -> SpiceStageResult:
+    """Build a :class:`SpiceStageResult` without running skrf or ngspice."""
+
+    spice_options = dict(options or {})
+    gun, gun_metadata = gun_from_options(spice_options)
+    target = Path(directory) if directory is not None else Path("fake_spice")
+    return SpiceStageResult(
+        result=make_fake_spice_result(),
+        gun=gun,
+        gun_metadata=gun_metadata,
+        deck_text="* fake ESD deck\n.tran 20p 150n uic\n",
+        subcircuit_text=".SUBCKT OPENEMC_BOARD inj ref prb pref\n.ENDS\n",
+        subcircuit_metadata={"strategy": "vectorfit"},
+        touchstone_text="# fake 2-port Touchstone\n",
+        touchstone_path=target / "board.s2p",
+        directory=target,
+        metadata={"gun": gun_metadata, "subcircuit": {"strategy": "vectorfit"}},
+    )
 
 
 class FakeRunner:

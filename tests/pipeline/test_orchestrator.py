@@ -65,6 +65,7 @@ def test_board_import_cached_per_path(monkeypatch, testboard_path, fake_runner) 
     monkeypatch.setattr(odb_module, "load", counting_load)
     scenario = Scenario(
         board=str(testboard_path),
+        workflow="signaling",
         regions=[
             {"name": "INJ1", "kind": "injection", "x": 5.0, "y": -10.0},
             {"name": "PROBE1", "kind": "probe", "x": 50.0, "y": -40.0},

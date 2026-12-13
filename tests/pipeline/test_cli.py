@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -15,6 +16,7 @@ def _write_scenario(tmp_path, board_path):
     scenario = Scenario(
         name="cli-test",
         board=str(board_path),
+        workflow="signaling",
         regions=[
             {"name": "INJ1", "kind": "injection", "x": 5.0, "y": -10.0},
             {"name": "PROBE1", "kind": "probe", "x": 50.0, "y": -40.0},
@@ -80,6 +82,47 @@ def test_main_run_engine_failure_returns_2(monkeypatch, capsys, tmp_path, testbo
 
     assert code == 2
     assert "no engine" in capsys.readouterr().err
+
+
+def test_main_run_esd_summary_reports_bounce(
+    monkeypatch, capsys, tmp_path, testboard_path
+) -> None:
+    from openemc.pipeline import spice_stage
+    from tests.pipeline.helpers import make_fake_spice_stage_result
+
+    def fake_spice(em_results, spice_options=None, *, runner, out_dir, **kwargs):
+        return make_fake_spice_stage_result(
+            dict(spice_options or {}),
+            directory=Path(out_dir),
+        )
+
+    monkeypatch.setattr(spice_stage, "run_esd_stage", fake_spice)
+    runner = FakeRunner(result=make_fake_em_result())
+    monkeypatch.setattr("openemc.em.Runner", lambda **kwargs: runner)
+    scenario = Scenario(
+        name="cli-esd",
+        board=str(testboard_path),
+        workflow="esd_bounce",
+        regions=[
+            {"name": "INJ1", "kind": "injection", "x": 5.0, "y": -10.0},
+            {"name": "PROBE1", "kind": "probe", "x": 50.0, "y": -40.0},
+        ],
+        em={"cell_size_mm": 1.5, "end_time_s": 3.0e-9},
+        spice={"voltage_kv": 4.0},
+    )
+    scenario_path = scenario.save(tmp_path / "scenario.json")
+    outdir = tmp_path / "out"
+
+    code = main_run([str(scenario_path), "-o", str(outdir), "--quiet", "--no-cache"])
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "bounce peak" in captured.out
+    assert "rebound" in captured.out
+    assert "gun=4.0 kV" in captured.out
+    assert (outdir / "spice" / "deck.cir").is_file()
+    assert (outdir / "spice" / "spice_result.npz").is_file()
+    assert runner.calls == 2
 
 
 def test_main_import_testboard(capsys, testboard_path) -> None:

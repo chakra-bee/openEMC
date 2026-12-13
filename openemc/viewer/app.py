@@ -14,8 +14,10 @@ Pressing Run captures the current board path + picked regions as a
 for observers and starts an :class:`openemc.pipeline.orchestrator.Orchestrator`
 run on a background ``QThreadPool`` worker.  The GUI thread never executes the
 FDTD stage; progress arrives through queued signals and is shown in the status
-bar.  On completion the probe voltages are plotted in nanoseconds, and a
-coupling/peak summary is shown in the status bar.
+bar.  For the default ``esd_bounce`` workflow the run includes the SPICE gun
+transient; on completion the ground-bounce waveform is plotted in nanoseconds
+and the bounce/rebound/gun summary is shown in the status bar.  A
+``signaling`` run keeps the M1 behaviour and plots the EM probe voltages.
 """
 
 from __future__ import annotations
@@ -42,6 +44,9 @@ _LOGGER = logging.getLogger(__name__)
 APP_TITLE = "openEMC — Board Viewer"
 #: File-dialog filter for supported ODB++ containers.
 ODB_FILTER = "ODB++ archives (*.tgz *.tar.gz *.zip *.tar);;All files (*)"
+
+#: Default ESD gun precharge built into viewer scenarios; matches the pipeline.
+DEFAULT_GUN_VOLTAGE_KV = 4.0
 
 
 class _PipelineSignals(QtCore.QObject):
@@ -295,7 +300,9 @@ class ViewerApp(QtWidgets.QMainWindow):
         self.clear_button = QtWidgets.QPushButton("Clear picks", page)
         self.run_button = QtWidgets.QPushButton("Run simulation", page)
         self.run_button.setToolTip(
-            "Run the openEMS FDTD pipeline for the picked injection and probe regions."
+            "Run the full ESD ground-bounce chain: openEMS FDTD (both "
+            "excitation directions), board vector fit, and an ngspice 4 kV "
+            "IEC 61000-4-2 transient."
         )
         buttons.addWidget(self.undo_button)
         buttons.addWidget(self.clear_button)
@@ -542,7 +549,7 @@ class ViewerApp(QtWidgets.QMainWindow):
         elif has_injection and has_probe:
             self.region_hint.setText(
                 "Injection and probe regions ready. Run simulation executes the "
-                "openEMS FDTD pipeline in the background."
+                "openEMS FDTD + ngspice ESD ground-bounce chain in the background."
             )
         else:
             self.region_hint.setText(
@@ -560,13 +567,19 @@ class ViewerApp(QtWidgets.QMainWindow):
         }
 
     def build_scenario_model(self) -> Any:
-        """Return the current state as a :class:`openemc.pipeline.Scenario`."""
+        """Return the current state as a :class:`openemc.pipeline.Scenario`.
+
+        The viewer always requests the ``esd_bounce`` workflow and seeds the
+        SPICE stage with the default 4 kV IEC 61000-4-2 gun.
+        """
 
         from openemc.pipeline.scenario import Scenario
 
         data = self.build_scenario()
         board_name = self.board.name if self.board is not None else Path(data["board"] or "").stem
         data["name"] = f"{board_name or 'board'}-esd"
+        data["workflow"] = "esd_bounce"
+        data["spice"] = {"voltage_kv": DEFAULT_GUN_VOLTAGE_KV}
         return Scenario.from_dict(data)
 
     def run_simulation(self) -> dict[str, Any]:
@@ -672,15 +685,50 @@ class ViewerApp(QtWidgets.QMainWindow):
         self._report_error(f"Simulation failed: {message}")
 
     def _plot_run_result(self, result: Any) -> None:
-        """Plot probe (or all) port voltages against time in nanoseconds."""
+        """Plot the run's headline waveform against time in nanoseconds.
+
+        For an ``esd_bounce`` run with a SPICE result the ground-bounce
+        waveform is the headline (the M2 exit criterion), so it replaces the
+        EM coupling curves; the two use very different time bases (150 ns
+        transient vs. a few-ns FDTD pulse) and the bounce already contains the
+        board response.  Runs without a SPICE result keep the M1 behaviour and
+        plot every EM probe voltage.
+        """
+
+        self.waveforms.clear()
+        self.waveforms.set_axis_labels(
+            x_label="time", x_units="ns", y_label="voltage", y_units="V"
+        )
+
+        bounce = None
+        waveform_method = getattr(result, "spice_waveform", None)
+        if callable(waveform_method):
+            bounce = waveform_method()
+        if bounce is not None:
+            time_s, voltage_v = bounce
+            em_result = getattr(result, "em_result", None)
+            probe = None
+            if em_result is not None:
+                probes = [
+                    port
+                    for port in getattr(em_result, "ports", ())
+                    if not getattr(port, "is_source", False)
+                ]
+                probe = probes[0] if probes else None
+            name = getattr(probe, "name", None) or "PROBE"
+            net = getattr(probe, "net", None) or "no net"
+            label = f"ESD bounce @ {name} ({net})"
+            self.waveforms.plot(voltage_v, x=time_s * 1e9, label=label)
+            if time_s.size:
+                peak_index = int(abs(voltage_v).argmax())
+                self.waveforms.cursor_at(float(time_s[peak_index]) * 1e9)
+            return
 
         em_result = getattr(result, "em_result", None)
         if em_result is None or not getattr(em_result, "ports", ()):
             raise ValueError("result contains no EM port data")
         probes = [port for port in em_result.ports if not getattr(port, "is_source", False)]
         ports = probes or list(em_result.ports)
-        self.waveforms.clear()
-        self.waveforms.set_axis_labels(x_label="time", x_units="ns", y_label="voltage", y_units="V")
         for port in ports:
             label = f"{port.name} ({port.net or 'no net'})"
             self.waveforms.plot(port.voltage_v, x=port.time_s * 1e9, label=label)
@@ -691,9 +739,23 @@ class ViewerApp(QtWidgets.QMainWindow):
 
     @staticmethod
     def _summarise_result(result: Any) -> str:
-        """Return a compact coupling/peak summary from the run metrics."""
+        """Return a compact bounce/coupling summary from the run metrics."""
 
         metrics = getattr(result, "metrics", None) or {}
+        bounce = metrics.get("bounce_peak_v")
+        if isinstance(bounce, (int, float)):
+            parts = [f"bounce peak {float(bounce):.3e} V"]
+            bounce_time = metrics.get("bounce_peak_time_s")
+            if isinstance(bounce_time, (int, float)):
+                parts[0] += f" @ {float(bounce_time) * 1e9:.2f} ns"
+            rebound = metrics.get("rebound_v")
+            if isinstance(rebound, (int, float)):
+                parts.append(f"rebound {float(rebound):.3e} V")
+            gun = metrics.get("gun_voltage_v")
+            if isinstance(gun, (int, float)):
+                parts.append(f"gun {float(gun) / 1e3:.1f} kV")
+            return " · ".join(parts)
+
         parts: list[str] = []
         ratio = metrics.get("coupling_ratio")
         if isinstance(ratio, (int, float)):

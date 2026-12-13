@@ -130,5 +130,63 @@ def test_build_scenario_model_matches_picks(qapp, testboard_path) -> None:
         assert isinstance(scenario, Scenario)
         assert scenario.board == str(testboard_path)
         assert [region["net"] for region in scenario.regions] == ["SIG1", "GND"]
+        assert scenario.workflow == "esd_bounce"
+        assert scenario.spice == {"voltage_kv": 4.0}
     finally:
         app.close()
+
+
+def test_run_button_plots_esd_bounce_when_spice_present(
+    qapp, testboard_path, monkeypatch
+) -> None:
+    """An esd_bounce RunResult plots the SPICE bounce as the headline curve."""
+
+    from dataclasses import replace
+
+    from tests.pipeline.helpers import make_fake_spice_result
+
+    class EsdOrchestrator(FakeOrchestrator):
+        def run(self, scenario, *, progress=None, base_dir=None):
+            result = super().run(scenario, progress=progress, base_dir=base_dir)
+            metrics = dict(result.metrics)
+            metrics.update(
+                {
+                    "bounce_peak_v": -0.231,
+                    "bounce_peak_time_s": 1.2e-9,
+                    "rebound_v": 0.02,
+                    "rebound_time_s": 0.0,
+                    "gun_voltage_v": 4000.0,
+                }
+            )
+            return replace(
+                result,
+                metrics=metrics,
+                spice_result=make_fake_spice_result(),
+            )
+
+    monkeypatch.setattr("openemc.pipeline.orchestrator.Orchestrator", EsdOrchestrator)
+    from openemc.viewer.app import ViewerApp
+
+    app = ViewerApp(testboard_path)
+    try:
+        app._handle_pick_point(5.0, -10.0)
+        app._handle_pick_point(50.0, -40.0)
+        app._on_run_clicked()
+        _pump(qapp)
+
+        assert app._pipeline_running is False
+        curves = app.waveforms.curves
+        assert len(curves) == 1
+        assert "ESD bounce" in curves[0].label
+        assert "PROBE1" in curves[0].label
+        assert "GND" in curves[0].label
+        assert curves[0].x.max() == pytest.approx(150.0, abs=1.0)
+        assert curves[0].y.min() < -0.2
+
+        assert "bounce peak" in app.last_summary
+        assert "rebound" in app.last_summary
+        assert "kV" in app.last_summary
+        assert "bounce peak" in app.statusBar().currentMessage()
+    finally:
+        app.close()
+

@@ -11,11 +11,15 @@ from tests.pipeline.helpers import TESTBOARD_ZIP, FakeRunner, make_fake_em_resul
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Register the slow integration marker for this directory."""
+    """Register the slow integration markers for this directory."""
 
     config.addinivalue_line(
         "markers",
         "em_integration: runs a real openEMS FDTD simulation (needs the openEMS venv)",
+    )
+    config.addinivalue_line(
+        "markers",
+        "m2_integration: full M2 ESD chain (needs ngspice and the openEMS venv)",
     )
 
 
@@ -36,7 +40,7 @@ def testboard_scenario(testboard_path) -> Scenario:
     return Scenario(
         name="fake-testboard",
         board=str(testboard_path),
-        workflow="esd_bounce",
+        workflow="signaling",
         regions=[
             {"name": "INJ1", "kind": "injection", "x": 5.0, "y": -10.0},
             {"name": "PROBE1", "kind": "probe", "x": 50.0, "y": -40.0},
