@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "name": "hackrf-one-shield-vaa",
+  "notes": "Rail response: 4 kV IEC 61000-4-2 strike on the HackRF One micro-USB connector shield tab (J1 pad 6, net USB_SHIELD), observing the analog VAA rail on its C3 power plane at (120, -140) mm, about 10 mm from the MAX2837 RF transceiver (U17) pin field. The probe measures the VAA plane against the solid C2 ground plane below it (1.08 mm core). The local analog VAA decoupling bank is declared as one equivalent shunt capacitor at the probe: the five VAA-to-GND ceramic capacitors within 17 mm of the probe (C87, C89, C91, C92, C93: 4 x 10 nF + 100 nF = 140 nF; pF-scale RF bypass parts add < 0.2 nF). ESR/ESL not modelled. IMPORTANT MODEL LIMIT: the current 2-port chain realises the probe as an ideal voltage-sense port (Z22 is not fitted), so this linear shunt cannot load the measured rail; the run differs from the nodecap baseline by only ~5% (solver/timestep level), not a physical stiffening. See the README 'Rail response under ESD' section. 4-layer HackRF One (CERN-OHL-P v2); board data is not committed (see README.md).",
+  "board": "external/agni-samples/odb/kicad/hackrf-one.odb.tgz",
+  "workflow": "esd_bounce",
+  "regions": [
+    {
+      "name": "ESD_USB_SHIELD",
+      "kind": "injection",
+      "x": 178.85,
+      "y": -123.062,
+      "z": 1.5814,
+      "layer": "C1F",
+      "net": "/mcu/usb/power/USB_SHIELD",
+      "radius": 0.5,
+      "component": "J1",
+      "pin": "6",
+      "distance": 0.0,
+      "snapped": true
+    },
+    {
+      "name": "VAA_RAIL_PLANE",
+      "kind": "observation",
+      "x": 120.0,
+      "y": -140.0,
+      "z": 0.2657,
+      "layer": "C3",
+      "net": "VAA",
+      "radius": 0.5,
+      "component": null,
+      "pin": null,
+      "distance": 0.0,
+      "snapped": true
+    }
+  ],
+  "em": {
+    "cell_size_mm": 1.5,
+    "padding_mm": 5.0,
+    "fmax_hz": 10000000000.0,
+    "end_time_s": 5e-09,
+    "region_mm": [112.0, -150.0, 180.0, -114.0],
+    "num_threads": 4,
+    "timeout_s": 600.0,
+    "verbose": 2,
+    "refine_thin_features": false,
+    "refine_vias": false
+  },
+  "spice": {
+    "voltage_kv": 4.0,
+    "components": [
+      {
+        "refdes": "C_VAA_BANK",
+        "kind": "cap",
+        "value": "140n",
+        "at": "probe",
+        "config": "shunt",
+        "net": "GND"
+      }
+    ]
+  }
+}

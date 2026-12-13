@@ -4,7 +4,7 @@ openEMC cross-simulates ESD and EMC on printed circuit boards: load an ODB++
 board, pick injection and observation regions in a 3D view, and simulate with
 openEMS (FDTD, full-wave board coupling) and ngspice (transient circuit).
 
-**Status:** M0–M3 working: ODB++ ingest, 3D viewer with click picking, the ESD ground-bounce chain (openEMS → vector fit → ngspice), component/TVS overlay, fit-artifact guard, HackRF One real-board runs, live progress bar. M4 signaling/EMI is planned.
+**Status:** M0–M3 (plus M3.5 rail observation) working: ODB++ ingest, 3D viewer with click picking, the ESD ground-bounce chain (openEMS → vector fit → ngspice), component/TVS overlay, fit-artifact guard, HackRF One real-board runs including VBUS/VCC/VAA rail-disturbance probes, live progress bar. M4 signaling/EMI is planned.
 
 ## Design philosophy
 

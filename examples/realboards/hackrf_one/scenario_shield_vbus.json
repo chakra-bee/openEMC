@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "name": "hackrf-one-shield-vbus",
+  "notes": "Rail response: 4 kV IEC 61000-4-2 strike on the HackRF One micro-USB connector shield tab (J1 pad 6, net USB_SHIELD), observing the raw incoming VBUS rail at the connector (J1 pad 12, net Net-(FB1-Pad1), the connector side of ferrite FB1). VBUS is the unregulated ~5 V USB power input, so this is the board's battery/input rail for a cable-borne strike. The probe measures the VBUS pad against the C2 ground plane below it. 4-layer HackRF One (CERN-OHL-P v2); board data is not committed (see README.md).",
+  "board": "external/agni-samples/odb/kicad/hackrf-one.odb.tgz",
+  "workflow": "esd_bounce",
+  "regions": [
+    {
+      "name": "ESD_USB_SHIELD",
+      "kind": "injection",
+      "x": 178.85,
+      "y": -123.062,
+      "z": 1.5814,
+      "layer": "C1F",
+      "net": "/mcu/usb/power/USB_SHIELD",
+      "radius": 0.5,
+      "component": "J1",
+      "pin": "6",
+      "distance": 0.0,
+      "snapped": true
+    },
+    {
+      "name": "VBUS_RAIL",
+      "kind": "observation",
+      "x": 175.975,
+      "y": -122.7,
+      "z": 1.5814,
+      "layer": "C1F",
+      "net": "Net-(FB1-Pad1)",
+      "radius": 0.5,
+      "component": "J1",
+      "pin": "12",
+      "distance": 0.0,
+      "snapped": true
+    }
+  ],
+  "em": {
+    "cell_size_mm": 1.5,
+    "padding_mm": 5.0,
+    "fmax_hz": 10000000000.0,
+    "end_time_s": 5e-09,
+    "region_mm": [112.0, -150.0, 180.0, -114.0],
+    "num_threads": 4,
+    "timeout_s": 600.0,
+    "verbose": 2,
+    "refine_thin_features": false,
+    "refine_vias": false
+  },
+  "spice": {
+    "voltage_kv": 4.0
+  }
+}

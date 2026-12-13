@@ -99,6 +99,18 @@ bounce the first-pulse value (flags unsupported excursions). **Exit check:** a
 component GUI editor, net-aware placement, probe-port loading beyond the
 open-circuit model.
 
+### M3.5 — Rail disturbance under ESD *(Dec 2026)*
+Rail-observation scenarios on the HackRF One repeat the 4 kV USB-shield strike
+and probe the raw VBUS node (5 V), an LPC4320 VCC pin (3.3 V) and the VAA plane
+(3.3 V assumed): the connector-adjacent VBUS pad sees −2.2/+5.4 V, while the
+on-board rails see ~10–17 mV peak-to-peak (0.2–0.3 % of nominal). This exposed
+the key modelling gap: the 2-port chain's probe is an ideal voltage-sense port,
+so a linear decap overlay at the probe cannot load the rail; the bare numbers
+are upper bounds. Populating the board's DNP shield-to-GND pads (100 nF) at the
+*injection* port does collapse the first pulse, but its late ring is fit-flagged.
+A "will it reset" verdict was deliberately not shipped; loaded-probe (Z22) or
+3-port extraction is the prerequisite for quantifying rail decap.
+
 ### M4 — Signaling / EMI workflow
 - PRBS-style driver on one trace set → coupled EMI waveform + spectrum at the
   observer point; rise-time degradation metrics.

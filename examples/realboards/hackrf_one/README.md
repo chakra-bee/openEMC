@@ -230,6 +230,137 @@ The TVS comparison rows are SPICE-only reruns against the same FDTD data
 (`scenario_usb_esd_tvs_u15.json`, `scenario_usb_esd_tvs_5v.json`,
 `scenario_usb_shield_esd_tvs_5v.json`); see `docs/esd_model.md`.
 
+## Rail response under ESD
+
+The same 4 kV contact discharge on the micro-USB **shield** tab (J1-6,
+(178.850, −123.062) mm) is repeated with the probe moved from a ground plane to
+three supply rails. The injection region, `em` options and gun are identical to
+`scenario_usb_shield_esd.json`, so the rail numbers are directly comparable.
+Each probe needs its own 2-port FDTD extraction (forward + reverse); the decap
+variants reuse that extraction and are SPICE-only reruns.
+
+### Where each rail is measured
+
+| Rail | Probe | Layer | Net | Probe reference | Nominal | Distance from strike |
+|---|---|---|---|---|---|---|
+| **VBUS** — raw USB input | J1-12 pad, (175.975, −122.700) mm | `C1F` | `Net-(FB1-Pad1)` | `C2` GND, 0.21 mm below | 5.0 V (unregulated) | 2.9 mm |
+| **VCC** — 3.3 V digital | U23-4 (LPC4320) pad, (161.799, −137.138) mm | `C1F` | `VCC` | `C2` GND, 0.21 mm below | 3.3 V | 22.1 mm |
+| **VAA** — analog | `C3` plane, (120.0, −140.0) mm | `C3` | `VAA` | `C2` GND, 1.08 mm core | 3.3 V (assumed) | 61.2 mm |
+
+- **VBUS:** J1-12 is the connector-side VBUS contact; ferrite **FB1** feeds the
+  `/mcu/usb/power/VBUS` net on the far side. J1-12 is therefore the raw
+  incoming 5 V node where a cable/battery-input strike lands. There are **no
+  populated capacitors on this connector-side node** in the BOM; U15's VBUS
+  clamp (pin 5) is on the far side of FB1, so this run sees the unprotected raw
+  node.
+- **VCC:** the probe is an LPC4320 VCC pin pad. The MCU's local decoupling bank
+  is the fourteen 100 nF 0402 capacitors ringing U23 within 17 mm of the
+  package centre (C128–C142, no C136) → **1.4 µF equivalent** (design-data
+  count; ESR/ESL not modelled). No local bulk capacitor is placed at U23 in the
+  BOM.
+- **VAA:** the probe is the analog power plane ~10 mm from the MAX2837 RF
+  transceiver (U17). Its local decoupling bank is the five VAA-to-GND ceramics
+  within 17 mm of the probe (C87, C89, C91, C92, C93: 4 × 10 nF + 100 nF) →
+  **140 nF equivalent**; the pF-scale RF bypass parts add < 0.2 nF.
+- Nominal voltages are **not** carried by the ODB++ data. VBUS = 5 V is the USB
+  input; VCC = 3.3 V is the board's digital rail; VAA = 3.3 V is an assumption
+  (the design data shows the switched/filtered analog companion of VCC through
+  Q1/Q2/Q4 and L2/L3, but no rail voltages).
+- The SPICE quantity is the **transient disturbance around the nominal DC
+  level**, not an absolute node voltage: the board model is linear and has no
+  regulator, load or DC operating point. "Dip 6 mV on the 3.3 V rail" means the
+  rail would sit at 3.294 V at that instant.
+
+### Measured response
+
+All rows: same 4 kV / 150 pF / 330 Ω / 150 nH gun and the same strike. Dip and
+spike are the negative and positive extrema of the probe waveform; percentages
+are relative to the nominal rail voltage.
+
+| Rail | Decap overlay | Dip | Spike | Peak-to-peak | FDTD coupling | Fit artifact |
+|---|---|---|---|---|---|---|
+| **VBUS** | none (no caps on this node) | **−2.225 V** @ 1.19 ns (−44.5 %) | **+5.431 V** @ 0.07 ns (+108.6 %) | **7.66 V** | 5.94 × 10⁻¹ | no |
+| **VCC** | none (baseline) | −5.71 mV @ 1.19 ns (−0.17 %) | +9.22 mV @ 1.11 ns (+0.28 %) | 14.9 mV | 8.94 × 10⁻⁴ | no |
+| **VCC** | 1.4 µF at probe (MCU bank) | −6.00 mV @ 0.97 ns (−0.18 %) | +9.42 mV @ 2.16 ns (+0.29 %) | 15.4 mV | 8.94 × 10⁻⁴ | no |
+| **VAA** | none (baseline) | −8.78 mV @ 0.51 ns (−0.27 %) | +8.35 mV @ 0.43 ns (+0.25 %) | 17.1 mV | 1.06 × 10⁻³ | no |
+| **VAA** | 140 nF at probe (analog bank) | −8.34 mV @ 0.49 ns (−0.25 %) | +8.68 mV @ 0.41 ns (+0.26 %) | 17.0 mV | 1.06 × 10⁻³ | no |
+| **VCC** (what-if) | 100 nF **at the strike** (populate DNP C155) | −3.6 µV @ 0.66 ns (first pulse) | +44.8 µV @ 1.98 ns (first pulse) | 0.048 mV | 8.94 × 10⁻⁴ | **flagged** |
+
+Cold wall times: VBUS 34.7 s, VCC 37.2 s, VAA 33.2 s; the SPICE-only variants
+(VCC/VAA nodecap, entry cap) are 16–19 s each because the FDTD data is cached.
+
+### Reading the table
+
+- **The connector-adjacent VBUS node is the only rail that moves by volts.**
+  The probe is 2.9 mm from the shield tab on the same connector, and the raw
+  node has no clamp on that side of FB1, so the strike couples almost directly
+  (peak coupling ratio 0.59). This is **near-field connector coupling**,
+  not PDN transport: with a 5 V DC input the rail would momentarily reach
+  ~10.4 V and sag to ~2.8 V. In a real product a USB ESD array at the connector
+  (before the ferrite) would clamp this; the HackRF design places U15's VBUS
+  clamp after FB1.
+- **The on-board VCC and VAA rails see ~10–17 mV peak-to-peak**, i.e. 0.2–0.3 %
+  of a 3.3 V rail. In DC terms the VCC rail would stay between 3.294 V and
+  3.309 V, and VAA between 3.291 V and 3.309 V. On this strike and this model
+  there is no rail-collapse margin issue at the MCU pin or the analog plane.
+  This is consistent with the earlier ground-plane result: the shield strike is
+  strongly launched at the connector but weakly transported 22–61 mm into the
+  board.
+- **The probe-side decap overlay does not physically change the rail voltage in
+  the current model.** The 2-port chain realises the probe as an **ideal
+  voltage-sense port** (only `Z11` and `Z21` are vector-fitted; the probe
+  self-impedance `Z22` is not realised). A linear shunt at the probe therefore
+  sits across an ideal source and cannot load it. The 4–5 % differences between
+  the `_nodecap` and overlay rows are solver/timestep-level, not a physical
+  stiffening (they move in both directions). Consequently the **bare rail
+  numbers above are an upper bound**: a real decap bank can only reduce them,
+  and the tool cannot yet quantify by how much. This is the main modelling gap
+  exposed by this wave (see `tests/spice/test_components.py::test_probe_overlay_is_recorded_but_open_circuit_probe_is_ideal`).
+- **The entry-cap what-if is where decoupling is modelled.** A shunt at the
+  *injection* port sees the gun's finite source impedance, so it changes the
+  strike current. Populating one of the DNP shield-to-GND 0805 pads (C155/R35,
+  no value in the BOM) with 100 nF collapses the VCC **first pulse** from
+  −5.7/+9.2 mV to −3.6/+44.8 µV (>99 %). The fitted model also produces a late
+  ~17 ns ring (+3.96 mV) that the fit-artifact guard flags as unsupported by
+  the raw FDTD trace; treat that late ring as **unvalidated**, not as a
+  predicted rail resonance. The honest summary is: entry decoupling clearly
+  changes the fast rail response, but the verification of any late-time effect
+  needs a denser/validated model.
+
+### How to apply this to your own board
+
+1. Export the board to ODB++ and load it (`openemc-viewer` or
+   `openemc-import`).
+2. **Strike where the EMC event enters** — a connector shell/pin, a cable
+   entry, a chassis tab — with the IEC gun parameters that match your test
+   (the scenario `em`/`spice` blocks are the whole configuration).
+3. **Probe the rail at the point that matters** — the MCU supply pin, the
+   regulator output, or the analog plane. Pick a pad/trace/plane with solid
+   copper on the reference layer so the port has a clean return. Use the design
+   data to sum the local decap bank and declare it as one shunt at the probe
+   (or, while the probe model remains a voltage sense, at the strike).
+4. Read the **dip/spike relative to the rail's nominal voltage** (the table
+   above shows the format). A few mV is not a collapse; a volt-scale excursion
+   at a connector-adjacent node is a placement/TVS question, not a PDN
+   question.
+5. Treat the bare rail number as an **upper bound** until the probe-loading
+   model is available, and cross-check any late-time feature against the raw
+   FDTD probe (the fit-artifact flag).
+
+### Reproduce
+
+```bash
+# Rail observation (one FDTD extraction per probe; ~35 s cold each)
+venv/bin/openemc-run examples/realboards/hackrf_one/scenario_shield_vbus.json
+venv/bin/openemc-run examples/realboards/hackrf_one/scenario_shield_vcc.json
+venv/bin/openemc-run examples/realboards/hackrf_one/scenario_shield_vaa.json
+
+# Decap comparison (same FDTD, SPICE-only; ~16-19 s each)
+venv/bin/openemc-run examples/realboards/hackrf_one/scenario_shield_vcc_nodecap.json
+venv/bin/openemc-run examples/realboards/hackrf_one/scenario_shield_vaa_nodecap.json
+venv/bin/openemc-run examples/realboards/hackrf_one/scenario_shield_vcc_entrycap.json
+```
+
 ## Regenerate
 
 ```bash
@@ -262,5 +393,16 @@ the `runs/`/`*_run` conventions.
 - The "rebound" metric is the global maximum in the pulse window; for the
   TVS runs the largest peak can be an early ring rather than the ~1.9 ns
   feature of the bare run.
-- The probe measures `C2`–`C3`; on this board that is GND against `VAA`. A
-  probe over the `VCC` half of `C3` would measure the other rail.
+- The original `GND_MIDBOARD` probe measures `C2`–`C3`; on this board that is
+  GND against `VAA`. The rail scenarios above instead put the signal conductor
+  on `VCC` (`C1F` pad) or `VAA` (`C3` plane) against the `C2` ground plane.
+- **Linear probe-side overlays cannot load the measured rail.** The 2-port
+  chain vector-fits `Z11`/`Z21` and realises the probe as an ideal
+  voltage-sense source, so a shunt R/C/L at the probe is across an ideal
+  source. The rail-observation numbers are therefore open-circuit/upper-bound;
+  quantifying a rail's own decap bank needs a loaded-probe (Z22) or 3-port
+  model, which is not implemented yet. Nonlinear probe clamps (TVS) do act
+  because they draw current from the ideal source.
+- Rail voltages are not in the ODB++ data: VBUS = 5 V (USB), VCC = 3.3 V, VAA
+  = 3.3 V (assumption). The SPICE waveform is a linear disturbance around that
+  DC level, not an absolute rail voltage with a regulator/load.

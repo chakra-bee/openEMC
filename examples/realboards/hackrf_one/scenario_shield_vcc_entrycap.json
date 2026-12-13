@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "name": "hackrf-one-shield-vcc-entrycap",
+  "notes": "Decoupling what-if at the strike entry: the same 4 kV USB-shield strike and the same VCC probe at the LPC4320 (U23) pin 4 VCC pad, but with a 100 nF shunt capacitor from the USB shield to ground at the connector. This is the physically effective placement for the existing 2-port model: the injection port has a finite source impedance, so a shunt there changes the strike current, whereas the probe port is an ideal voltage-sense port. The HackRF One BOM has DNP shield-to-GND pads C155/R35 (0805, no value fitted); this run is a what-if that populates one with 100 nF. The EM extraction is identical to scenario_shield_vcc.json, so this is a SPICE-only rerun. The first-pulse rail disturbance collapses, but the fitted model also produces a late ~17 ns ring that the fit-artifact guard flags as unsupported by the raw FDTD; treat that late ring as unvalidated (run_result.json fit_artifact.flagged = true). 4-layer HackRF One (CERN-OHL-P v2); board data is not committed (see README.md).",
+  "board": "external/agni-samples/odb/kicad/hackrf-one.odb.tgz",
+  "workflow": "esd_bounce",
+  "regions": [
+    {
+      "name": "ESD_USB_SHIELD",
+      "kind": "injection",
+      "x": 178.85,
+      "y": -123.062,
+      "z": 1.5814,
+      "layer": "C1F",
+      "net": "/mcu/usb/power/USB_SHIELD",
+      "radius": 0.5,
+      "component": "J1",
+      "pin": "6",
+      "distance": 0.0,
+      "snapped": true
+    },
+    {
+      "name": "VCC_RAIL_U23",
+      "kind": "observation",
+      "x": 161.7986,
+      "y": -137.13768,
+      "z": 1.5814,
+      "layer": "C1F",
+      "net": "VCC",
+      "radius": 0.5,
+      "component": "U23",
+      "pin": "4",
+      "distance": 0.0,
+      "snapped": true
+    }
+  ],
+  "em": {
+    "cell_size_mm": 1.5,
+    "padding_mm": 5.0,
+    "fmax_hz": 10000000000.0,
+    "end_time_s": 5e-09,
+    "region_mm": [112.0, -150.0, 180.0, -114.0],
+    "num_threads": 4,
+    "timeout_s": 600.0,
+    "verbose": 2,
+    "refine_thin_features": false,
+    "refine_vias": false
+  },
+  "spice": {
+    "voltage_kv": 4.0,
+    "components": [
+      {
+        "refdes": "C155_WHATIF",
+        "kind": "cap",
+        "value": "100n",
+        "at": "injection",
+        "config": "shunt",
+        "net": "GND"
+      }
+    ]
+  }
+}
