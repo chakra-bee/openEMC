@@ -1,0 +1,3 @@
+# Regenerable ODB++ export; rebuild with:
+#   kicad-cli pcb export odb testboard.kicad_pcb -o odb/testboard.zip
+odb/
