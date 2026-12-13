@@ -1,0 +1,18 @@
+# Normalize line endings in the repository
+* text=auto
+
+# Sources
+*.py text
+*.sh text eol=lf
+*.md text
+*.toml text
+*.yml text
+*.json text
+
+# Binary / external artifacts should never be diffed
+*.tgz binary
+*.tar.gz binary
+*.odb binary
+*.kicad_pcb binary
+*.h5 binary
+*.vtu binary

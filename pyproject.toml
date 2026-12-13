@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openemc"
+version = "0.0.1"
+description = "Open-source ESD/EMC cross-simulation: ODB++ PCBs simulated with openEMS (FDTD) and ngspice (transient circuit)"
+readme = "README.md"
+requires-python = ">=3.12"
+# NOTE: license intentionally undecided yet (see docs/INITIAL_PLAN.md §6);
+# add the `license` field + LICENSE file before first external contribution.
+authors = [{ name = "openEMC contributors" }]
+keywords = ["pcb", "esd", "emc", "openems", "ngspice", "fdtd", "odb++"]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Intended Audience :: Science/Research",
+  "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+]
+
+# Runtime dependency policy:
+#   numpy/scipy   -> geometry + numerics everywhere
+#   scikit-rf     -> Touchstone S-params, VectorFitting (analysis/, spice/subckt)
+#   pyvista       -> 3D board rendering + click picking (viewer/)
+#   pyqtgraph     -> fast waveform plots inside the Qt GUI (viewer/)
+#   matplotlib    -> headless figure export (analysis/report)
+# openEMS + ngspice are SYSTEM dependencies (see docs/setup.md); they are
+# invoked via their own bindings/binary and are intentionally NOT pip packages.
+dependencies = [
+  "numpy>=1.26",
+  "scipy>=1.11",
+  "scikit-rf>=1.0",
+  "pyvista>=0.44",
+  "pyqtgraph>=0.13",
+  "PySide6>=6.6",
+  "matplotlib>=3.8",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+  "pytest-cov",
+  "ruff",
+  "mypy",
+]
+
+[project.scripts]
+openemc-viewer = "openemc.cli:main_viewer"
+openemc-run = "openemc.cli:main_run"
+openemc-import = "openemc.cli:main_import"
+
+[tool.setuptools.packages.find]
+include = ["openemc*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

@@ -1,0 +1,35 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- openEMS / simulation artifacts ---
+*.vtu
+*.vtk
+*.h5
+*.tdf
+sim_out/
+runs/
+
+# --- KiCad / EDA intermediates ---
+*.kicad_pcb-bak
+*-backups/
+fp-info-cache
+
+# --- Downloaded / external assets ---
+external/
+downloads/
+*.tgz
+*.tar.gz
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+.DS_Store
