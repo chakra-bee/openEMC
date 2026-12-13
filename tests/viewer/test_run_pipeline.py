@@ -1,0 +1,134 @@
+"""Viewer Run-button wiring: background orchestration, plotting and recovery."""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from openemc.pipeline import Scenario
+from tests.pipeline.helpers import FakeOrchestrator
+
+
+def _pump(qapp, timeout_ms: int = 10_000) -> None:
+    """Wait for the global thread pool and deliver queued signals."""
+
+    from PySide6 import QtCore
+
+    QtCore.QThreadPool.globalInstance().waitForDone(timeout_ms)
+    for _ in range(5):
+        qapp.processEvents(QtCore.QEventLoop.ProcessEventsFlag.AllEvents)
+
+
+def test_run_button_plots_probe_waveform(qapp, testboard_path, monkeypatch) -> None:
+    monkeypatch.setattr("openemc.pipeline.orchestrator.Orchestrator", FakeOrchestrator)
+    from openemc.viewer.app import ViewerApp
+
+    app = ViewerApp(testboard_path)
+    try:
+        app._handle_pick_point(5.0, -10.0)
+        app._handle_pick_point(50.0, -40.0)
+        assert app.run_button.isEnabled()
+
+        finished = []
+        app.simulation_finished.connect(finished.append)
+
+        app._on_run_clicked()
+
+        # The GUI thread returned immediately; the run is on the pool.
+        assert app._pipeline_running is True
+        assert app.run_button.isEnabled() is False
+        assert len(app.waveforms.curves) == 1  # the initial demo curve
+
+        _pump(qapp)
+
+        assert app._pipeline_running is False
+        assert app.run_button.isEnabled() is True
+        assert len(finished) == 1
+        assert app.last_result is finished[0]
+        assert FakeOrchestrator.instances[-1].calls == 1
+
+        curves = app.waveforms.curves
+        assert len(curves) == 1
+        assert "PROBE1" in curves[0].label
+        assert "GND" in curves[0].label
+        # x axis is ns, not seconds: the synthetic run lasts ~12 ns.
+        assert curves[0].x.max() == pytest.approx(12.0, abs=0.1)
+        assert curves[0].y.max() == pytest.approx(1.0e-3, rel=0.05)
+
+        assert "coupling" in app.statusBar().currentMessage()
+        assert "coupling" in app.last_summary
+    finally:
+        app.close()
+
+
+def test_run_does_not_block_gui_thread(qapp, testboard_path, monkeypatch) -> None:
+    class SlowOrchestrator(FakeOrchestrator):
+        def run(self, scenario, *, progress=None, base_dir=None):
+            time.sleep(0.25)
+            return super().run(scenario, progress=progress, base_dir=base_dir)
+
+    monkeypatch.setattr("openemc.pipeline.orchestrator.Orchestrator", SlowOrchestrator)
+    from openemc.viewer.app import ViewerApp
+
+    app = ViewerApp(testboard_path)
+    try:
+        app._handle_pick_point(5.0, -10.0)
+        app._handle_pick_point(50.0, -40.0)
+
+        started = time.monotonic()
+        app._on_run_clicked()
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.15, f"Run click blocked the GUI thread for {elapsed:.3f} s"
+        assert app._pipeline_running is True
+
+        _pump(qapp)
+        assert app._pipeline_running is False
+        assert app.waveforms.curves
+    finally:
+        app.close()
+
+
+def test_pipeline_failure_re_enables_button(qapp, testboard_path, monkeypatch) -> None:
+    class FailingOrchestrator(FakeOrchestrator):
+        def run(self, scenario, *, progress=None, base_dir=None):
+            from openemc.pipeline import PipelineError
+
+            raise PipelineError("em", "simulated engine failure")
+
+    monkeypatch.setattr("openemc.pipeline.orchestrator.Orchestrator", FailingOrchestrator)
+    from openemc.viewer.app import ViewerApp
+
+    app = ViewerApp(testboard_path)
+    try:
+        app._handle_pick_point(5.0, -10.0)
+        app._handle_pick_point(50.0, -40.0)
+        failures = []
+        app.simulation_failed.connect(failures.append)
+
+        app._on_run_clicked()
+        _pump(qapp)
+
+        assert app._pipeline_running is False
+        assert app.run_button.isEnabled() is True
+        assert failures and "simulated engine failure" in failures[0]
+        assert "failed" in app.statusBar().currentMessage().casefold()
+        assert len(app.waveforms.curves) == 1  # demo curve untouched
+    finally:
+        app.close()
+
+
+def test_build_scenario_model_matches_picks(qapp, testboard_path) -> None:
+    from openemc.viewer.app import ViewerApp
+
+    app = ViewerApp(testboard_path)
+    try:
+        app._handle_pick_point(5.0, -10.0)
+        app._handle_pick_point(50.0, -40.0)
+        scenario = app.build_scenario_model()
+
+        assert isinstance(scenario, Scenario)
+        assert scenario.board == str(testboard_path)
+        assert [region["net"] for region in scenario.regions] == ["SIG1", "GND"]
+    finally:
+        app.close()

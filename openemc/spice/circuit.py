@@ -1,3 +1,292 @@
-# Intention: user component values (R/C/L, decoupling networks, IC pin stubs,
-# terminations) mapped onto board nets -> netlist assembly. Values come from
-# user input (BOM overlay / interactive), keyed by refdes/net.
+"""Assemble complete M2 ESD decks: board subcircuit + gun + probe + ngspice control.
+
+The generated deck is flat and self-contained (the board subcircuit text is
+embedded, not included from a file).  A fine transient step near ``t = 0`` is
+used because the IEC edge is sub-nanosecond; ``uic`` is essential so the gun
+capacitor's precharge is not replaced by a DC operating point.
+
+Units are SI throughout: seconds, volts, amperes, ohms, farads, henries.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from .netlist_writer import deck as _deck
+from .netlist_writer import fmt
+from .runner import SpiceResult
+from .sources import Gun, double_exponential_current_source
+from .subckt import BOARD_SUBCKT_NAME
+
+#: Default transient stop time for the M2 ESD run, in seconds.
+DEFAULT_TSTOP_S = 150e-9
+
+#: Default transient step for the M2 ESD run, in seconds.
+DEFAULT_TSTEP_S = 20e-12
+
+#: Default high-impedance probe resistor, in ohms.
+DEFAULT_PROBE_RESISTANCE_OHM = 1e12
+
+
+@dataclass(frozen=True)
+class EsdDeckOptions:
+    """Knobs for the M2 ESD transient deck.
+
+    Attributes
+    ----------
+    v0_v:
+        Default gun precharge when :func:`build_esd_deck` constructs a gun.
+    tstop_s, tstep_s:
+        Transient span/step in seconds.  20 ps over 150 ns resolves the
+        sub-nanosecond edge and the ~50 ns tail.
+    inj_node, ref_node, probe_node:
+        Top-level node names.  ``ref_node`` is normally global ``0``.
+    probe_resistance_ohm:
+        High-impedance probe load in ohms (a DC path for the floating probe).
+    raw_filename:
+        ASCII raw file written by the ``.control`` block.
+    method:
+        ngspice integration method (``"trap"`` or ``"gear"``).
+    reltol, abstol, vntol, chgtol, gmin, trtol:
+        ngspice tolerance/option values.  Tighter than the defaults so
+        millivolt-level ground bounce is not lost.
+    save_current:
+        Save the gun current vector in the raw file (needed by the M2 check).
+    extra_options:
+        Additional ``.options`` entries.
+    """
+
+    v0_v: float = 4000.0
+    tstop_s: float = DEFAULT_TSTOP_S
+    tstep_s: float = DEFAULT_TSTEP_S
+    inj_node: str = "inj"
+    ref_node: str = "0"
+    probe_node: str = "prb"
+    probe_resistance_ohm: float = DEFAULT_PROBE_RESISTANCE_OHM
+    raw_filename: str = "probe.vraw"
+    method: str = "trap"
+    reltol: float = 1e-5
+    abstol: float = 1e-12
+    vntol: float = 1e-9
+    chgtol: float = 1e-15
+    gmin: float = 1e-12
+    trtol: float = 1.0
+    save_current: bool = True
+    extra_options: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.v0_v <= 0.0:
+            raise ValueError("v0_v must be positive")
+        if self.tstop_s <= 0.0 or self.tstep_s <= 0.0:
+            raise ValueError("tstop_s and tstep_s must be positive")
+        if self.tstep_s > self.tstop_s:
+            raise ValueError("tstep_s must not exceed tstop_s")
+        if self.probe_resistance_ohm <= 0.0:
+            raise ValueError("probe_resistance_ohm must be positive")
+        if self.method not in ("trap", "gear"):
+            raise ValueError("method must be 'trap' or 'gear'")
+        for name in (
+            "inj_node",
+            "ref_node",
+            "probe_node",
+            "raw_filename",
+        ):
+            if not getattr(self, name):
+                raise ValueError(f"{name} must not be empty")
+
+    def options_line(self) -> dict[str, Any]:
+        """Return the ``.options`` mapping used by the deck writer."""
+
+        options: dict[str, Any] = {
+            "reltol": self.reltol,
+            "abstol": self.abstol,
+            "vntol": self.vntol,
+            "chgtol": self.chgtol,
+            "gmin": self.gmin,
+            "trtol": self.trtol,
+            "method": self.method,
+        }
+        options.update(dict(self.extra_options))
+        return options
+
+
+def _subcircuit_name(text: str) -> str:
+    """Return the first ``.SUBCKT`` name in *text*."""
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.upper().startswith(".SUBCKT"):
+            parts = stripped.split()
+            if len(parts) >= 2:
+                return parts[1]
+    return BOARD_SUBCKT_NAME
+
+
+def _body_lines(text: str) -> list[str]:
+    return [line for line in text.splitlines() if line.strip()]
+
+
+def build_esd_deck(
+    board_subcircuit_text: str,
+    *,
+    gun: Gun | None = None,
+    options: EsdDeckOptions | None = None,
+    title: str | None = None,
+) -> str:
+    """Return a complete gun + board + probe + ``.tran`` deck.
+
+    The board subcircuit must expose ``inj ref prb pref`` (the output of
+    :func:`openemc.spice.subckt.build_board_subcircuit`).  The probe is left
+    open apart from a 1e12 ohm DC path; its voltage is written to
+    ``<raw_filename>`` as ``v(prb)``.
+    """
+
+    options = options or EsdDeckOptions()
+    gun = gun or Gun(v0_v=options.v0_v)
+    fragment = gun.netlist(options.inj_node, options.ref_node)
+    board_name = _subcircuit_name(board_subcircuit_text)
+
+    body: list[str] = [f"* --- board subcircuit ({board_name}) ---"]
+    body.extend(_body_lines(board_subcircuit_text))
+    body.append("* --- gun and measurement ---")
+    body.extend(_body_lines(fragment.text))
+    body.append(
+        f"Xboard {options.inj_node} {options.ref_node} "
+        f"{options.probe_node} {options.ref_node} {board_name}"
+    )
+    body.append(
+        f"Rprobe {options.probe_node} {options.ref_node} "
+        f"{fmt(options.probe_resistance_ohm)}"
+    )
+
+    vectors = [f"v({options.probe_node})", f"v({options.inj_node})"]
+    if options.save_current:
+        vectors.append(fragment.current_vector)
+    controls = [
+        "set filetype=ascii",
+        "run",
+        f"write {options.raw_filename} " + " ".join(vectors),
+    ]
+    header = title or (
+        f"openEMC M2 ESD: {gun.v0_v:.0f} V IEC 61000-4-2 into {board_name}"
+    )
+    return _deck(
+        title=header,
+        body_lines=body,
+        analyses=[f".tran {fmt(options.tstep_s)} {fmt(options.tstop_s)} uic"],
+        controls=controls,
+        options=options.options_line(),
+    )
+
+
+def build_short_circuit_deck(
+    gun: Gun | None = None,
+    *,
+    options: EsdDeckOptions | None = None,
+    title: str | None = None,
+) -> str:
+    """Return a gun-into-a-short deck for current-waveform validation."""
+
+    options = options or EsdDeckOptions()
+    gun = gun or Gun(v0_v=options.v0_v)
+    fragment = gun.netlist(options.inj_node, options.ref_node)
+    body = [f"* --- gun ({gun.v0_v:.0f} V) ---"]
+    body.extend(_body_lines(fragment.text))
+    body.append(f"Vshort {options.inj_node} {options.ref_node} 0")
+    controls = [
+        "set filetype=ascii",
+        "run",
+        f"write {options.raw_filename} {fragment.current_vector} v({options.inj_node})",
+    ]
+    header = title or f"openEMC ESD gun short-circuit check ({gun.v0_v:.0f} V)"
+    return _deck(
+        title=header,
+        body_lines=body,
+        analyses=[f".tran {fmt(options.tstep_s)} {fmt(options.tstop_s)} uic"],
+        controls=controls,
+        options=options.options_line(),
+    )
+
+
+def build_current_source_deck(
+    board_subcircuit_text: str,
+    *,
+    options: EsdDeckOptions | None = None,
+    peak_current_a: float = 30.0,
+    title: str | None = None,
+) -> str:
+    """Return a comparison deck using the double-exponential current source.
+
+    This ignores the board input impedance (the source current is prescribed),
+    so it is a validation/comparison variant, not the M2 default.
+    """
+
+    options = options or EsdDeckOptions()
+    board_name = _subcircuit_name(board_subcircuit_text)
+    body = [f"* --- board subcircuit ({board_name}) ---"]
+    body.extend(_body_lines(board_subcircuit_text))
+    body.append(
+        double_exponential_current_source(
+            options.inj_node,
+            options.ref_node,
+            peak_current_a=peak_current_a,
+        )
+    )
+    body.append(
+        f"Xboard {options.inj_node} {options.ref_node} "
+        f"{options.probe_node} {options.ref_node} {board_name}"
+    )
+    body.append(
+        f"Rprobe {options.probe_node} {options.ref_node} "
+        f"{fmt(options.probe_resistance_ohm)}"
+    )
+    controls = [
+        "set filetype=ascii",
+        "run",
+        f"write {options.raw_filename} v({options.probe_node}) v({options.inj_node})",
+    ]
+    header = title or (
+        f"openEMC M2 comparison: {peak_current_a:.0f} A double-exponential into {board_name}"
+    )
+    return _deck(
+        title=header,
+        body_lines=body,
+        analyses=[f".tran {fmt(options.tstep_s)} {fmt(options.tstop_s)} uic"],
+        controls=controls,
+        options=options.options_line(),
+    )
+
+
+def probe_waveform(
+    result: SpiceResult,
+    node: str = "prb",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(time_s, probe_voltage_v)`` from a transient :class:`SpiceResult`."""
+
+    return result.time_s, result.voltage(node)
+
+
+def gun_current_waveform(
+    result: SpiceResult,
+    gun: Gun,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(time_s, gun_current_a)`` using the gun's sense vector."""
+
+    return result.time_s, result.vector(gun.netlist().current_vector)
+
+
+__all__ = [
+    "DEFAULT_PROBE_RESISTANCE_OHM",
+    "DEFAULT_TSTEP_S",
+    "DEFAULT_TSTOP_S",
+    "EsdDeckOptions",
+    "build_current_source_deck",
+    "build_esd_deck",
+    "build_short_circuit_deck",
+    "gun_current_waveform",
+    "probe_waveform",
+]

@@ -4,14 +4,18 @@ The window composes:
 
 * a PyVista 3D view of the loaded board (:class:`openemc.viewer.board_scene.BoardScene`),
 * click-to-region picking (:class:`openemc.viewer.picking.RegionPicker`),
-* a waveform panel (:class:`openemc.viewer.plots.WaveformPanel`), currently fed
-  a synthetic demo trace,
-* a region list with undo/clear controls and a placeholder "Run simulation"
-  button that emits :attr:`ViewerApp.run_requested` with a scenario dictionary.
+* a waveform panel (:class:`openemc.viewer.plots.WaveformPanel`) fed by the
+  pipeline's probe waveforms,
+* a region list with undo/clear controls and a **real** "Run simulation"
+  button.
 
-The app talks only to ``openemc.odb``, ``openemc.board`` and the viewer
-modules.  Running the EM/SPICE pipeline is deliberately left to a later
-milestone (and to :mod:`openemc.pipeline`).
+Pressing Run captures the current board path + picked regions as a
+:class:`openemc.pipeline.scenario.Scenario`, emits :attr:`ViewerApp.run_requested`
+for observers and starts an :class:`openemc.pipeline.orchestrator.Orchestrator`
+run on a background ``QThreadPool`` worker.  The GUI thread never executes the
+FDTD stage; progress arrives through queued signals and is shown in the status
+bar.  On completion the probe voltages are plotted in nanoseconds, and a
+coupling/peak summary is shown in the status bar.
 """
 
 from __future__ import annotations
@@ -38,6 +42,66 @@ _LOGGER = logging.getLogger(__name__)
 APP_TITLE = "openEMC — Board Viewer"
 #: File-dialog filter for supported ODB++ containers.
 ODB_FILTER = "ODB++ archives (*.tgz *.tar.gz *.zip *.tar);;All files (*)"
+
+
+class _PipelineSignals(QtCore.QObject):
+    """Qt signal carrier for one background pipeline run.
+
+    ``progress`` emits ``(stage, fraction_or_None, message)``; ``finished``
+    emits the :class:`~openemc.pipeline.orchestrator.RunResult` and ``failed``
+    emits a human-readable error message.  Because the task runs on a worker
+    thread, Qt delivers these via queued connections on the GUI thread.
+    """
+
+    progress = QtCore.Signal(str, object, str)
+    finished = QtCore.Signal(object)
+    failed = QtCore.Signal(str)
+
+
+class _PipelineTask(QtCore.QRunnable):
+    """Run the orchestrator off the GUI thread.
+
+    Parameters
+    ----------
+    signals:
+        Signal carrier owned by the window (kept alive until completion).
+    scenario:
+        A :class:`~openemc.pipeline.scenario.Scenario` (or scenario mapping).
+    orchestrator_factory:
+        Optional zero-argument callable returning an orchestrator.  When
+        ``None`` the pipeline's default :class:`Orchestrator` is constructed
+        inside :meth:`run` (so tests can monkeypatch the class).
+    """
+
+    def __init__(
+        self,
+        signals: _PipelineSignals,
+        scenario: Any,
+        orchestrator_factory: Any | None = None,
+    ) -> None:
+        super().__init__()
+        self.signals = signals
+        self.scenario = scenario
+        self._orchestrator_factory = orchestrator_factory
+
+    def _on_progress(self, stage: str, fraction: float | None, message: str) -> None:
+        self.signals.progress.emit(stage, fraction, message)
+
+    def run(self) -> None:
+        try:
+            if self._orchestrator_factory is not None:
+                orchestrator = self._orchestrator_factory()
+            else:
+                # Imported here (worker thread) so the viewer already imported
+                # and so tests can monkeypatch the pipeline class.
+                from openemc.pipeline.orchestrator import Orchestrator
+
+                orchestrator = Orchestrator()
+            result = orchestrator.run(self.scenario, progress=self._on_progress)
+        except Exception as exc:  # noqa: BLE001 - reported in the status bar
+            self.signals.failed.emit(str(exc))
+            return
+        self.signals.finished.emit(result)
 
 
 def _qt_is_offscreen() -> bool:
@@ -107,16 +171,23 @@ def _create_view(parent: QtWidgets.QWidget) -> tuple[QtWidgets.QWidget, Any, boo
 
 
 class ViewerApp(QtWidgets.QMainWindow):
-    """Interactive board viewer with picking and a waveform panel.
+    """Interactive board viewer with picking, a waveform panel and a run button.
 
     Signals
     -------
     run_requested:
         Emitted with ``{"board": <path>, "regions": [<region dict>, ...]}`` when
-        the placeholder "Run simulation" button is pressed.
+        a run is requested (kept for scripting/observers).
+    simulation_finished:
+        Emitted with the :class:`~openemc.pipeline.orchestrator.RunResult` after
+        a successful background run.
+    simulation_failed:
+        Emitted with the error message when a background run fails.
     """
 
     run_requested = QtCore.Signal(object)
+    simulation_finished = QtCore.Signal(object)
+    simulation_failed = QtCore.Signal(str)
 
     def __init__(
         self,
@@ -131,8 +202,16 @@ class ViewerApp(QtWidgets.QMainWindow):
         self.plotter: Any | None = None
         self.state = ViewerState()
         self.last_scenario: dict[str, Any] | None = None
+        self.last_result: Any | None = None
+        self.last_summary: str = ""
         self._view_widget: QtWidgets.QWidget | None = None
         self._interactive = False
+        self._pipeline_running = False
+        self._pipeline_signals: _PipelineSignals | None = None
+        self._pipeline_task: _PipelineTask | None = None
+        self._orchestrator_factory: Any | None = None
+        self._closing = False
+        self._pipeline_pool = QtCore.QThreadPool.globalInstance()
 
         self.setWindowTitle(APP_TITLE)
         self.resize(1440, 900)
@@ -216,7 +295,7 @@ class ViewerApp(QtWidgets.QMainWindow):
         self.clear_button = QtWidgets.QPushButton("Clear picks", page)
         self.run_button = QtWidgets.QPushButton("Run simulation", page)
         self.run_button.setToolTip(
-            "Placeholder: emits the scenario for the EM/SPICE pipeline (not implemented yet)."
+            "Run the openEMS FDTD pipeline for the picked injection and probe regions."
         )
         buttons.addWidget(self.undo_button)
         buttons.addWidget(self.clear_button)
@@ -270,7 +349,7 @@ class ViewerApp(QtWidgets.QMainWindow):
         self.open_button.clicked.connect(self._open_file_dialog)
         self.undo_button.clicked.connect(self.undo_pick)
         self.clear_button.clicked.connect(self.clear_picks)
-        self.run_button.clicked.connect(self.run_simulation)
+        self.run_button.clicked.connect(self._on_run_clicked)
 
     # -- board loading ---------------------------------------------------
 
@@ -457,18 +536,20 @@ class ViewerApp(QtWidgets.QMainWindow):
         self.clear_button.setEnabled(has_regions)
         has_injection = any(region.kind == "injection" for region in regions)
         has_probe = any(region.kind in {"probe", "observation"} for region in regions)
-        self.run_button.setEnabled(has_injection and has_probe)
-        if has_injection and has_probe:
+        self.run_button.setEnabled(has_injection and has_probe and not self._pipeline_running)
+        if self._pipeline_running:
+            self.region_hint.setText("Simulation running — see the status bar for progress.")
+        elif has_injection and has_probe:
             self.region_hint.setText(
-                "Injection and probe regions ready. Run simulation is a placeholder "
-                "for the EM/SPICE pipeline."
+                "Injection and probe regions ready. Run simulation executes the "
+                "openEMS FDTD pipeline in the background."
             )
         else:
             self.region_hint.setText(
                 "Pick an injection region and a probe region to enable the run button."
             )
 
-    # -- scenario / simulation placeholder -------------------------------
+    # -- scenario / simulation -------------------------------------------
 
     def build_scenario(self) -> dict[str, Any]:
         """Return the current viewer scenario as plain data."""
@@ -478,16 +559,159 @@ class ViewerApp(QtWidgets.QMainWindow):
             "regions": self.picker.as_dicts() if self.picker is not None else [],
         }
 
+    def build_scenario_model(self) -> Any:
+        """Return the current state as a :class:`openemc.pipeline.Scenario`."""
+
+        from openemc.pipeline.scenario import Scenario
+
+        data = self.build_scenario()
+        board_name = self.board.name if self.board is not None else Path(data["board"] or "").stem
+        data["name"] = f"{board_name or 'board'}-esd"
+        return Scenario.from_dict(data)
+
     def run_simulation(self) -> dict[str, Any]:
-        """Emit :attr:`run_requested` with the current scenario (placeholder)."""
+        """Emit :attr:`run_requested` with the current scenario.
+
+        This only captures/announces the scenario; the button handler
+        (:meth:`_on_run_clicked`) additionally starts the background run.
+        """
 
         scenario = self.build_scenario()
         self.last_scenario = scenario
         self.run_requested.emit(scenario)
-        self.statusBar().showMessage(
-            "Simulation requested — the EM/SPICE pipeline is not implemented yet."
-        )
         return scenario
+
+    def _on_run_clicked(self) -> None:
+        """Button handler: capture the scenario and start the pipeline."""
+
+        if self._pipeline_running:
+            return
+        if self.picker is None or self.board_path is None:
+            self.statusBar().showMessage("Open a board and pick regions first.", 5000)
+            return
+        self.run_simulation()
+        try:
+            scenario = self.build_scenario_model()
+        except Exception as exc:  # noqa: BLE001 - bad region data
+            self._report_error(f"Could not build a scenario: {exc}")
+            return
+        self.start_pipeline(scenario)
+
+    def start_pipeline(self, scenario: Any) -> bool:
+        """Run *scenario* on the background pool; returns ``False`` if busy.
+
+        The parameter may be a :class:`~openemc.pipeline.scenario.Scenario` or a
+        plain scenario mapping.  Progress and completion are delivered through
+        queued Qt signals on the GUI thread.
+        """
+
+        if self._pipeline_running:
+            self.statusBar().showMessage("A simulation is already running.", 5000)
+            return False
+
+        signals = _PipelineSignals(self)
+        signals.progress.connect(self._on_pipeline_progress)
+        signals.finished.connect(self._on_pipeline_finished)
+        signals.failed.connect(self._on_pipeline_failed)
+
+        task = _PipelineTask(signals, scenario, self._orchestrator_factory)
+        self._pipeline_signals = signals
+        self._pipeline_task = task
+        self._pipeline_running = True
+        self._set_running_ui(True)
+        self.statusBar().showMessage("Starting simulation…")
+        self._pipeline_pool.start(task)
+        return True
+
+    def _set_running_ui(self, running: bool) -> None:
+        if running:
+            self.run_button.setEnabled(False)
+            self.run_button.setText("Running…")
+            return
+        self.run_button.setText("Run simulation")
+        self._refresh_regions()
+
+    def _on_pipeline_progress(self, stage: str, fraction: float | None, message: str) -> None:
+        if fraction is None:
+            text = f"{stage}: {message}"
+        else:
+            text = f"{stage} ({fraction * 100:.0f}%) — {message}"
+        self.statusBar().showMessage(text)
+        if hasattr(self, "region_hint"):
+            self.region_hint.setText(text)
+
+    def _on_pipeline_finished(self, result: Any) -> None:
+        self._pipeline_running = False
+        self.last_result = result
+        try:
+            self._plot_run_result(result)
+            summary = self._summarise_result(result)
+        except Exception as exc:  # noqa: BLE001 - plotting must not crash the app
+            self._pipeline_task = None
+            self._pipeline_signals = None
+            self._set_running_ui(False)
+            self.simulation_failed.emit(str(exc))
+            self._report_error(f"Simulation finished but results could not be shown: {exc}")
+            return
+
+        self._pipeline_task = None
+        self._pipeline_signals = None
+        self._set_running_ui(False)
+        self.last_summary = summary
+        self.tabs.setCurrentWidget(self.waveforms)
+        message = f"Simulation complete — {summary}" if summary else "Simulation complete."
+        self.statusBar().showMessage(message, 15000)
+        self.simulation_finished.emit(result)
+
+    def _on_pipeline_failed(self, message: str) -> None:
+        self._pipeline_running = False
+        self._pipeline_task = None
+        self._pipeline_signals = None
+        self._set_running_ui(False)
+        self.simulation_failed.emit(message)
+        self._report_error(f"Simulation failed: {message}")
+
+    def _plot_run_result(self, result: Any) -> None:
+        """Plot probe (or all) port voltages against time in nanoseconds."""
+
+        em_result = getattr(result, "em_result", None)
+        if em_result is None or not getattr(em_result, "ports", ()):
+            raise ValueError("result contains no EM port data")
+        probes = [port for port in em_result.ports if not getattr(port, "is_source", False)]
+        ports = probes or list(em_result.ports)
+        self.waveforms.clear()
+        self.waveforms.set_axis_labels(x_label="time", x_units="ns", y_label="voltage", y_units="V")
+        for port in ports:
+            label = f"{port.name} ({port.net or 'no net'})"
+            self.waveforms.plot(port.voltage_v, x=port.time_s * 1e9, label=label)
+        first = ports[0]
+        if getattr(first, "time_s", None) is not None and first.time_s.size:
+            peak_index = int(abs(first.voltage_v).argmax())
+            self.waveforms.cursor_at(float(first.time_s[peak_index]) * 1e9)
+
+    @staticmethod
+    def _summarise_result(result: Any) -> str:
+        """Return a compact coupling/peak summary from the run metrics."""
+
+        metrics = getattr(result, "metrics", None) or {}
+        parts: list[str] = []
+        ratio = metrics.get("coupling_ratio")
+        if isinstance(ratio, (int, float)):
+            parts.append(f"coupling {float(ratio):.3e}")
+        probe_number = metrics.get("probe_port")
+        ports = metrics.get("ports") or {}
+        entry = ports.get(str(probe_number)) if probe_number is not None else None
+        if isinstance(entry, dict):
+            peak = entry.get("peak_v")
+            if isinstance(peak, (int, float)):
+                parts.append(f"probe peak {float(peak):.3e} V")
+            net = entry.get("net")
+            if net:
+                parts.append(f"net {net}")
+        delay = metrics.get("delay_s")
+        if isinstance(delay, (int, float)):
+            parts.append(f"delay {float(delay) * 1e9:.2f} ns")
+        return " · ".join(parts)
 
     # -- dialogs / export ------------------------------------------------
 
@@ -539,7 +763,7 @@ class ViewerApp(QtWidgets.QMainWindow):
             "About openEMC",
             "<b>openEMC</b><br>"
             "Open-source ESD/EMC PCB cross-simulation.<br><br>"
-            "3D viewer and region picking (M1). Simulation pipeline coming later.",
+            "3D viewer, region picking and an openEMS FDTD run wired end-to-end (M1).",
         )
 
     def _report_error(self, message: str) -> None:
@@ -558,6 +782,17 @@ class ViewerApp(QtWidgets.QMainWindow):
         self.statusBar().showMessage("Ready — open an ODB++ file or directory to begin.")
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._closing = True
+        if self._pipeline_signals is not None:
+            for signal in (
+                self._pipeline_signals.progress,
+                self._pipeline_signals.finished,
+                self._pipeline_signals.failed,
+            ):
+                with suppress(RuntimeError):
+                    signal.disconnect()
+            self._pipeline_signals = None
+        self._pipeline_pool.clear()
         if self.picker is not None:
             self.picker.detach()
         if self.plotter is not None:

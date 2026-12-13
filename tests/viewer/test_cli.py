@@ -28,8 +28,10 @@ def test_viewer_help_does_not_import_qt(capsys) -> None:
     assert "openemc-viewer" in capsys.readouterr().out
 
 
-def test_placeholder_entry_points_exit_2(capsys) -> None:
-    assert main_run([]) == 2
-    assert "not implemented yet" in capsys.readouterr().err
-    assert main_import([]) == 2
-    assert "not implemented yet" in capsys.readouterr().err
+def test_cli_entry_points_require_a_scenario_or_board() -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main_run([])
+    assert excinfo.value.code == 2
+    with pytest.raises(SystemExit) as excinfo:
+        main_import([])
+    assert excinfo.value.code == 2

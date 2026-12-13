@@ -1,3 +1,1032 @@
-# Intention: convert frequency-domain board response (Touchstone or fitted model)
-# into a SPICE subcircuit. Two strategies: (a) ngspice Efref frequency-table
-# element, (b) scikit-rf VectorFitting -> passive RLC/Cauer synthesis fallback.
+"""Board S/Z-parameter to ngspice subcircuit synthesis.
+
+Efref checkpoint (ngspice 45.2, verified 2026-12-13)
+====================================================
+
+The M2 plan asked for an empirical check of ngspice's ``E ... FREQ`` /
+"Efref" frequency-table element before relying on it.  Findings on
+``ngspice-45.2`` (``/usr/bin/ngspice``, source build "Fri Sep 12 2025"):
+
+**Accepted syntax (AC analysis only)**
+
+.. code-block:: none
+
+    EXFER out 0 FREQ {V(in)} = R_I
+    +(0 1 0) (1e6 0.5 0) (1e9 0.1 0)
+
+* ``FREQ {<control expression>} = <keyword> <table>`` where the keyword is
+  ``MAG`` (linear gain + degrees, the default phase unit), ``DEG``, ``RAD``,
+  ``DB`` (gain in dB + degrees) or ``R_I`` (real + imaginary parts).
+* The table is a list of ``(frequency, real, imag)`` tuples.  Frequencies are
+  in **Hz**.  Both spaces and commas separate the three fields.
+* 45.2 quirk 1: a ``Hz`` suffix on the frequency (as printed in the manual)
+  makes the parser fail with ``Undefined parameter [v]``.  Emit bare numbers.
+* 45.2 quirk 2: the **first** frequency must be a **single-digit integer
+  literal** (``0``-``9``).  ``0`` is the natural DC point; ``10``, ``1e3`` or
+  ``2.0`` in the first tuple fail with ``Undefined parameter [v]``.  Later
+  tuples accept scientific notation.
+* The response is multiplied by the control expression with no
+  normalisation.  AC interpolation is **piecewise linear in frequency**;
+  below the first point the first value is held and above the last point the
+  last value is held (tested from 10 mHz to 1 THz).
+
+**Transient analysis is not supported in 45.2**
+
+The ``E ... FREQ`` element is not a native transient device: ngspice rewrites
+it into an XSPICE ``xfer`` code model.  In transient mode the log contains::
+
+    Instance: a_gen_out   Message: The xfer code model does not support transient analysis.
+
+and the source behaves as a constant gain equal to its DC/first-table value
+(it does not convolve).  A unity table therefore passes the control waveform
+through unchanged, and an RC-low-pass table never produces the exponential
+step response.  This is independent of the element name
+(``Efref`` vs ``Eout``) and of ``uic``.  The manual (v45/v47) confirms "only
+AC analysis is supported".  **Efref therefore cannot implement the M2
+transient and the project pivots to vector fitting.**
+
+Chosen fallback: vector-fitted Z-parameter state space
+======================================================
+
+The board is represented as the open-circuit two-port
+
+.. code-block:: none
+
+    V1(f) = Z11(f) * I1(f) + Z12(f) * I2(f)
+    V2(f) = Z21(f) * I1(f) + Z22(f) * I2(f)
+
+with the probe open (``I2 = 0``).  Only ``Z11`` (input impedance seen by the
+gun) and ``Z21`` (transfer impedance to the probe) are needed.  Each is fitted
+independently with :class:`skrf.vectorFitting.VectorFitting` (pole/residue
+form) and realised as a small state-space network driven by the sensed
+injection current:
+
+* a 0 V source ``V1`` in series with port 1 senses ``I1 = i(V1)``;
+* one 1 nF state capacitor per real pole (two per complex-conjugate pair),
+  with a resistor ``R = -1/(Re(p) * C)`` and cross-coupling ``±Im(p) * C``;
+* a behavioural voltage source drives ``V1`` from ``Z11(s) * I1`` and another
+  drives the probe from ``Z21(s) * I1``.
+
+The 1 nF state capacitors keep every resistor in a numerically comfortable
+range (instead of ngspice's 1e-12 ohm clamp for 1 F realisations).  The
+Y-parameter/Thevenin alternative (input admittance plus a voltage-transfer
+block) was also considered; the direct Z form is simpler here because the
+probe is open (``I2 = 0``), so only ``Z11`` and ``Z21`` are required.  A
+passive RLC/Cauer one-port synthesis was **not** used: ``Z21`` is a transfer
+impedance, not a positive-real one-port impedance (its real part changes sign
+with frequency), so a passive one-port synthesis of it is not generally
+valid.  The state-space realisation of the same pole/residue model is stable,
+handles ``Z21`` directly and is numerically robust.  The gun itself (see
+:mod:`openemc.spice.sources`) is a physical 150 pF / 330 ohm network, so the
+board loading is included.  The S-parameter state-space export of
+scikit-rf was evaluated and also works in ngspice, but its Z21 low-frequency
+extrapolation is poor because it weights absolute S error while the probe
+port is nearly open (``S22 ~ 1``); the direct Z fit is better conditioned.
+
+Data-quality caveat for M2
+--------------------------
+The testboard's FDTD ``Z21`` between ~50 and ~300 MHz is visibly noisy
+(the real part changes sign on a 25 MHz grid) because the transfer impedance
+is tiny compared with the port impedances.  The fitted model is therefore the
+board representation used by SPICE; its reconstruction error is reported in
+the metadata (for the M2 testboard: Z21 median ~1.3 %, normalized absolute
+error ~2.4 %).  A NumPy convolution using the **raw** FDTD ``Z21`` with linear
+interpolation can differ from SPICE by tens of percent at the sub-100 ps
+initial spike.  That is a limitation of the FDTD low-frequency data, not of
+the ngspice realisation; a denser/longer FDTD run or a separately measured
+DC point would improve it.
+"""
+
+from __future__ import annotations
+
+import json
+import warnings as _warnings
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import skrf  # type: ignore[import-untyped]
+from skrf.vectorFitting import VectorFitting  # type: ignore[import-untyped]
+
+#: Default reference impedance for Touchstone/S-parameter input, in ohms.
+DEFAULT_REFERENCE_OHM = 50.0
+
+#: Name of the generated ngspice subcircuit.
+BOARD_SUBCKT_NAME = "OPENEMC_BOARD"
+
+#: Pins of the generated subcircuit: port 1 signal/reference, port 2 signal/reference.
+BOARD_PINS = ("inj", "ref", "prb", "pref")
+
+#: State capacitance used by the realisation; large enough to avoid tiny resistors.
+DEFAULT_STATE_CAPACITANCE_F = 1e-9
+
+#: Default target RMS error for the vector fit.
+DEFAULT_FIT_TARGET_ERROR = 1e-5
+
+#: Default maximum model order (real poles + twice complex poles).
+DEFAULT_FIT_MAX_ORDER = 40
+
+#: Synthetic low-frequency samples inserted below the FDTD band, in hertz.
+DEFAULT_LOW_FREQ_POINTS_HZ = (1.0e5, 1.0e6, 1.0e7)
+
+#: Poles faster than this multiple of the fit bandwidth are folded into the constant.
+_POLE_PRUNING_FACTOR = 50.0
+
+
+class BoardModelError(RuntimeError):
+    """Raised when frequency-domain board data cannot be fitted or synthesised."""
+
+
+class EfrefUnsupportedError(BoardModelError):
+    """Raised when the unusable ``E ... FREQ`` strategy is requested.
+
+    ngspice 45.2 rewrites ``E ... FREQ`` to an XSPICE ``xfer`` model that only
+    supports AC analysis; in transient it applies only its DC table gain.  Use
+    ``strategy="vectorfit"`` instead (see the module docstring).
+    """
+
+
+@dataclass(frozen=True)
+class RationalModel:
+    """A real rational response ``H(s) = d + s*e + sum(r_k/(s-p_k))``.
+
+    Units are those of the fitted response (ohms for Z11/Z21).  Pole pairs
+    returned by the fit are conjugate; only the positive-imaginary pole is
+    used as the pair representative.
+    """
+
+    name: str
+    poles: np.ndarray
+    residues: np.ndarray
+    constant: float = 0.0
+    proportional: float = 0.0
+    rms_error: float = 0.0
+    relative_error_median: float = 0.0
+    relative_error_p90: float = 0.0
+    relative_error_max: float = 0.0
+    normalized_abs_error: float = 0.0
+    pruned_poles: int = 0
+    fit_warnings: tuple[str, ...] = ()
+
+    def evaluate(self, freq_hz: Sequence[float] | np.ndarray) -> np.ndarray:
+        """Evaluate the fitted response at frequencies in hertz."""
+
+        freqs = np.asarray(freq_hz, dtype=float)
+        s = 2j * np.pi * freqs
+        response = np.full(s.shape, complex(self.constant) + complex(self.proportional) * s)
+        for pole, residue in zip(self.poles, self.residues, strict=True):
+            if np.imag(pole) == 0.0:
+                response += residue / (s - pole)
+            else:
+                response += residue / (s - pole) + np.conjugate(residue) / (
+                    s - np.conjugate(pole)
+                )
+        return response
+
+    @property
+    def pole_count(self) -> int:
+        """Number of modelled poles (complex pairs counted once each)."""
+
+        return int(self.poles.size)
+
+    def as_metadata(self) -> dict[str, Any]:
+        """Return a JSON-friendly description of the model."""
+
+        return {
+            "name": self.name,
+            "poles": [[float(np.real(p)), float(np.imag(p))] for p in self.poles],
+            "residues": [[float(np.real(r)), float(np.imag(r))] for r in self.residues],
+            "constant": float(self.constant),
+            "proportional": float(self.proportional),
+            "poles_count": self.pole_count,
+            "rms_error": float(self.rms_error),
+            "relative_error_median": float(self.relative_error_median),
+            "relative_error_p90": float(self.relative_error_p90),
+            "relative_error_max": float(self.relative_error_max),
+            "normalized_abs_error": float(self.normalized_abs_error),
+            "pruned_poles": int(self.pruned_poles),
+            "fit_warnings": list(self.fit_warnings),
+        }
+
+
+def as_network(
+    data: Any,
+    *,
+    reference_ohm: float = DEFAULT_REFERENCE_OHM,
+) -> skrf.Network:
+    """Convert supported board data into a 2-port :class:`skrf.Network`.
+
+    Accepted inputs:
+
+    * :class:`skrf.Network` (must have two ports);
+    * a path to a Touchstone file (``.s2p``);
+    * a mapping with ``freq_hz``/``frequency_hz`` (or ``f``), ``s``/``S``
+      (shape ``(n, 2, 2)``) and optional scalar/array ``z0``;
+    * an ``EmResult``-like object exposing ``ports`` and ``s_parameters()``.
+      The full 2-port matrix must be present; a single-excitation result
+      raises :class:`BoardModelError` rather than guessing S12/S22.
+    * a tuple/list of such one-excitation ``EmResult``-like objects (one per
+      port driven), which are combined into the full 2-port matrix.  Only
+      excited-port columns are trusted; passive-port "measurements" are
+      ignored because they are numerical noise.
+
+    The returned network is always 2-port and referenced to
+    *reference_ohm* (unless an input Network carries its own ``z0``).
+    """
+
+    if isinstance(data, skrf.Network):
+        network = data.copy()
+    elif isinstance(data, (str, Path)):
+        try:
+            network = skrf.Network(str(data))
+        except Exception as exc:
+            raise BoardModelError(f"cannot read Touchstone/Network from {data}: {exc}") from exc
+    elif isinstance(data, Mapping):
+        network = _network_from_mapping(data, reference_ohm=reference_ohm)
+    elif hasattr(data, "s_parameters") and hasattr(data, "ports"):
+        network = _network_from_em_result(data, reference_ohm=reference_ohm)
+    elif isinstance(data, (tuple, list)) and data and hasattr(data[0], "s_parameters"):
+        network = _network_from_em_results(data, reference_ohm=reference_ohm)
+    elif isinstance(data, tuple) and len(data) >= 2:
+        freq, values = data[0], data[1]
+        z0 = data[2] if len(data) > 2 else reference_ohm
+        network = _network_from_arrays(freq, values, z0=z0)
+    else:
+        raise BoardModelError(
+            "unsupported board data; pass a 2-port skrf.Network, a Touchstone path, "
+            "a mapping with freq_hz/s, or an EmResult-like object"
+        )
+
+    if network.nports != 2:
+        raise BoardModelError(
+            f"board subcircuit synthesis needs a 2-port network, got {network.nports} ports"
+        )
+    if network.frequency.npoints < 4:
+        raise BoardModelError("at least four frequency points are required for a fit")
+    if not np.all(np.isfinite(network.s)):
+        raise BoardModelError("network contains non-finite S-parameters")
+    return network
+
+
+def _network_from_arrays(
+    freq_hz: Any,
+    s: Any,
+    *,
+    z0: Any = DEFAULT_REFERENCE_OHM,
+) -> skrf.Network:
+    freq = np.asarray(freq_hz, dtype=float).reshape(-1)
+    values = np.asarray(s, dtype=complex)
+    if values.ndim != 3 or values.shape[0] != freq.size or values.shape[1:] != (2, 2):
+        raise BoardModelError(
+            f"S must have shape (n_freq, 2, 2), got {values.shape} for {freq.size} frequencies"
+        )
+    z0_array = np.asarray(z0, dtype=float)
+    if z0_array.ndim == 0:
+        z0_value: Any = float(z0_array)
+    elif z0_array.ndim == 1 and z0_array.size == 2:
+        if np.allclose(z0_array[0], z0_array[1]):
+            z0_value = float(z0_array[0])
+        else:
+            z0_value = np.broadcast_to(z0_array.reshape(1, 2), (freq.size, 2))
+    else:
+        raise BoardModelError("z0 must be a scalar or two-element vector")
+    return skrf.Network(
+        frequency=skrf.Frequency.from_f(freq, unit="hz"),
+        s=values,
+        z0=z0_value,
+    )
+
+
+def _network_from_mapping(data: Mapping[str, Any], *, reference_ohm: float) -> skrf.Network:
+    freq = None
+    for key in ("freq_hz", "frequency_hz", "f", "frequency"):
+        if key in data:
+            freq = data[key]
+            break
+    if freq is None:
+        raise BoardModelError("mapping input needs a 'freq_hz' (or 'frequency_hz'/'f') key")
+    values = None
+    for key in ("s", "S", "sparams", "s_parameters"):
+        if key in data:
+            values = data[key]
+            break
+    if values is None:
+        raise BoardModelError("mapping input needs an 's' (or 'S') key")
+    return _network_from_arrays(
+        freq,
+        values,
+        z0=data.get("z0", data.get("z0_ohm", reference_ohm)),
+    )
+
+
+def _em_result_terms(data: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, list[tuple[int, int]]]:
+    """Return (freq, S, filled-mask, z0, measured terms) from an EmResult-like object.
+
+    Only columns belonging to an **excited** port are trusted.  A passive
+    port can expose a numerically non-zero incident-wave vector in the raw
+    result, so treating every ``s_parameters()`` entry as a real S term would
+    silently inject noise into S12/S22 for a single-excitation run.
+    """
+
+    ports = list(data.ports)
+    by_number = {port.number: port for port in ports}
+    if 1 not in by_number or 2 not in by_number:
+        raise BoardModelError("EmResult-like input must contain ports 1 and 2")
+    freq = np.asarray(by_number[1].freq_hz, dtype=float)
+    measured = data.s_parameters()
+    values = np.zeros((freq.size, 2, 2), dtype=complex)
+    filled = np.zeros((2, 2), dtype=bool)
+    for source in ports:
+        if getattr(source, "kind", "") != "excite":
+            continue
+        j = int(source.number)
+        if j not in (1, 2):
+            continue
+        for i in (1, 2):
+            term = measured.get((i, j))
+            if term is None:
+                continue
+            values[:, i - 1, j - 1] = np.asarray(term, dtype=complex).reshape(-1)
+            filled[i - 1, j - 1] = True
+    z0 = (
+        float(by_number[1].reference_ohm)
+        if getattr(by_number[1], "reference_ohm", None)
+        else DEFAULT_REFERENCE_OHM
+    )
+    terms = [(i + 1, j + 1) for i in range(2) for j in range(2) if filled[i, j]]
+    return freq, values, filled, z0, terms
+
+
+def _network_from_em_result(data: Any, *, reference_ohm: float) -> skrf.Network:
+    """Build a 2-port Network from one EmResult-like object (duck typed)."""
+
+    freq, values, filled, z0, terms = _em_result_terms(data)
+    if not np.all(filled):
+        missing = [(i, j) for i in (1, 2) for j in (1, 2) if not filled[i - 1, j - 1]]
+        raise BoardModelError(
+            "a single EmResult-like object does not contain a full 2-port S matrix; "
+            f"missing {missing} (measured: {terms}). Run the second excitation "
+            "direction (port roles swapped) and pass both results as a tuple, or "
+            "combine them into an skrf.Network."
+        )
+    return _network_from_arrays(freq, values, z0=z0 or reference_ohm)
+
+
+def _network_from_em_results(data: Sequence[Any], *, reference_ohm: float) -> skrf.Network:
+    """Combine several one-excitation EmResult-like objects into one 2-port."""
+
+    if not data:
+        raise BoardModelError("no EmResult-like objects supplied")
+    first_freq, first_values, first_filled, first_z0, _terms = _em_result_terms(data[0])
+    freq = first_freq
+    values = np.zeros((freq.size, 2, 2), dtype=complex)
+    filled = np.zeros((2, 2), dtype=bool)
+    z0 = first_z0
+    for i in range(2):
+        for j in range(2):
+            if first_filled[i, j]:
+                values[:, i, j] = first_values[:, i, j]
+                filled[i, j] = True
+    for item in data[1:]:
+        item_freq, item_values, item_filled, item_z0, _terms = _em_result_terms(item)
+        if item_freq.size != freq.size or not np.allclose(item_freq, freq):
+            raise BoardModelError(
+                "combined EmResult-like objects must use the same frequency grid"
+            )
+        z0 = z0 or item_z0
+        for i in range(2):
+            for j in range(2):
+                if item_filled[i, j]:
+                    values[:, i, j] = item_values[:, i, j]
+                    filled[i, j] = True
+    if not np.all(filled):
+        missing = [(i, j) for i in (1, 2) for j in (1, 2) if not filled[i - 1, j - 1]]
+        raise BoardModelError(
+            f"combined EmResult-like objects still miss S terms {missing}; "
+            "run both excitation directions and pass both results"
+        )
+    return _network_from_arrays(freq, values, z0=z0 or reference_ohm)
+
+
+def _select_band(
+    network: skrf.Network,
+    *,
+    fmax_hz: float | None,
+    fmin_hz: float | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    freq = np.asarray(network.f, dtype=float)
+    order = np.argsort(freq)
+    freq = freq[order]
+    s = np.asarray(network.s, dtype=complex)[order]
+    keep = np.ones(freq.size, dtype=bool)
+    if fmax_hz is not None:
+        if fmax_hz <= 0.0:
+            raise BoardModelError("fmax_hz must be positive")
+        keep &= freq <= float(fmax_hz)
+    if fmin_hz is not None:
+        if fmin_hz < 0.0:
+            raise BoardModelError("fmin_hz must be non-negative")
+        keep &= freq >= float(fmin_hz)
+    freq = freq[keep]
+    s = s[keep]
+    if freq.size < 4:
+        raise BoardModelError(
+            f"only {freq.size} frequency points remain after band selection; need at least four"
+        )
+    return freq, s
+
+
+def _z_from_s(freq: np.ndarray, s: np.ndarray, z0: Any) -> np.ndarray:
+    """Convert S to Z for a 2-port with reference impedance *z0*.
+
+    ``z0`` may be a scalar or a two-element vector (per-port reference
+    impedances).  The general formula is
+    ``Z = sqrt(Z0) (I + S) (I - S)^-1 sqrt(Z0)``.
+    """
+
+    z0_vector = np.asarray(z0, dtype=float).reshape(-1)
+    if z0_vector.size == 1:
+        z0_vector = np.full(2, float(z0_vector[0]))
+    if z0_vector.size != 2 or np.any(z0_vector <= 0.0):
+        raise BoardModelError("reference impedance must be a positive scalar or two-vector")
+    root = np.diag(np.sqrt(z0_vector))
+    identity = np.eye(2, dtype=complex)
+    z = np.empty_like(s)
+    for index in range(freq.size):
+        matrix = s[index]
+        try:
+            z[index] = root @ (identity + matrix) @ np.linalg.inv(identity - matrix) @ root
+        except np.linalg.LinAlgError as exc:
+            raise BoardModelError(
+                f"S matrix is singular at {freq[index]:.6g} Hz; cannot convert to Z"
+            ) from exc
+    return z
+
+
+def _dc_estimate(values: np.ndarray, freq: np.ndarray) -> float:
+    """Linear-extrapolate the real part of *values* to DC; clamp to positive."""
+
+    count = min(8, freq.size)
+    if count < 2:
+        estimate = float(np.real(values[0]))
+    else:
+        estimate = float(np.polyfit(freq[:count], np.real(values[:count]), 1)[-1])
+    if not np.isfinite(estimate):
+        estimate = float(np.real(values[0]))
+    if estimate < 0.0:
+        estimate = max(float(np.real(values[0])), 1e-3)
+    return estimate
+
+
+def _fit_warnings(callable_: Any) -> tuple[Any, tuple[str, ...]]:
+    """Run *callable_* while capturing warnings; return (result, messages)."""
+
+    with _warnings.catch_warnings(record=True) as records:
+        _warnings.simplefilter("always")
+        result = callable_()
+    return result, tuple(str(record.message) for record in records)
+
+
+def _prune_fast_poles(
+    poles: np.ndarray,
+    residues: np.ndarray,
+    constant: float,
+    *,
+    fmax_hz: float,
+) -> tuple[np.ndarray, np.ndarray, float, int]:
+    """Fold poles far above the fit band into the constant term.
+
+    A pole much faster than the highest fitted frequency contributes
+    ``-r/p`` at low frequency.  Removing it avoids very fast state variables
+    (and ngspice's tiny-resistor clamp) without changing the in-band response.
+    """
+
+    if poles.size == 0:
+        return poles, residues, constant, 0
+    limit = 2.0 * np.pi * max(fmax_hz, 1.0) * _POLE_PRUNING_FACTOR
+    keep = np.ones(poles.size, dtype=bool)
+    added = 0.0
+    pruned = 0
+    for index, pole in enumerate(poles):
+        if abs(pole) <= limit:
+            continue
+        residue = residues[index]
+        if np.imag(pole) == 0.0:
+            added += float(np.real(-residue / pole))
+            keep[index] = False
+            pruned += 1
+        else:
+            if np.imag(pole) < 0.0:
+                continue
+            added += float(np.real(-2.0 * residue / pole))
+            keep[index] = False
+            # Drop the conjugate partner as well.
+            for partner in range(index + 1, poles.size):
+                if np.isclose(poles[partner], np.conjugate(pole), rtol=1e-6, atol=1e-9):
+                    keep[partner] = False
+                    break
+            pruned += 1
+    return poles[keep], residues[keep], constant + added, pruned
+
+
+def _relative_stats(
+    model_values: np.ndarray,
+    reference_values: np.ndarray,
+) -> tuple[float, float, float, float]:
+    """Return (median, p90, max) relative error and normalized absolute error."""
+
+    magnitude = np.abs(reference_values)
+    floor = max(1e-12, 1e-3 * float(np.max(magnitude)))
+    relative = np.abs(model_values - reference_values) / np.maximum(magnitude, floor)
+    absolute = float(np.max(np.abs(model_values - reference_values)))
+    normalized = absolute / max(float(np.max(magnitude)), 1e-12)
+    return (
+        float(np.median(relative)),
+        float(np.percentile(relative, 90)),
+        float(np.max(relative)),
+        normalized,
+    )
+
+
+def _fit_one_port(
+    response: np.ndarray,
+    freq: np.ndarray,
+    *,
+    name: str,
+    dc_value: float,
+    low_freq_points_hz: Sequence[float],
+    target_error: float,
+    max_order: int,
+) -> RationalModel:
+    """Fit one complex frequency response with VectorFitting."""
+
+    extras = sorted(float(value) for value in low_freq_points_hz if 0.0 < value < freq[0])
+    fit_freq = np.concatenate([np.asarray(extras, dtype=float), freq])
+    fit_values = np.zeros(fit_freq.size, dtype=complex)
+    for index, extra in enumerate(extras):
+        fraction = extra / freq[0]
+        # Linear bridge from the physical DC value to the lowest measured point.
+        fit_values[index] = (1.0 - fraction) * dc_value + fraction * response[0]
+    fit_values[len(extras) :] = response
+
+    network = skrf.Network(
+        frequency=skrf.Frequency.from_f(fit_freq, unit="hz"),
+        s=fit_values[:, None, None],
+        z0=1.0,
+    )
+    fitter = VectorFitting(network)
+    _, messages = _fit_warnings(
+        lambda: fitter.auto_fit(
+            target_error=float(target_error),
+            model_order_max=int(max_order),
+            parameter_type="s",
+            enforce_dc=True,
+        )
+    )
+    if fitter.poles is None or fitter.residues is None:
+        raise BoardModelError(f"vector fitting produced no poles for {name}")
+
+    poles = np.asarray(fitter.poles, dtype=complex).copy()
+    residues = np.asarray(fitter.residues[0, :], dtype=complex).copy()
+    constant = float(np.real(fitter.constant_coeff[0]))
+    proportional = float(np.real(fitter.proportional_coeff[0]))
+    if np.any(np.real(poles) > 0.0):
+        worst = float(np.max(np.real(poles)))
+        raise BoardModelError(
+            f"vector fit for {name} is unstable (max pole real part {worst:.3e} rad/s); "
+            "the board data may violate passivity"
+        )
+
+    poles, residues, constant, pruned = _prune_fast_poles(
+        poles, residues, constant, fmax_hz=float(freq[-1])
+    )
+    model = RationalModel(
+        name=name,
+        poles=poles,
+        residues=residues,
+        constant=constant,
+        proportional=proportional,
+        pruned_poles=pruned,
+        fit_warnings=messages,
+    )
+    model_values = model.evaluate(freq)
+    median, p90, maximum, normalized = _relative_stats(model_values, response)
+    rms = float(np.sqrt(np.mean(np.abs(model_values - response) ** 2)))
+    return RationalModel(
+        name=model.name,
+        poles=model.poles,
+        residues=model.residues,
+        constant=model.constant,
+        proportional=model.proportional,
+        rms_error=rms,
+        relative_error_median=median,
+        relative_error_p90=p90,
+        relative_error_max=maximum,
+        normalized_abs_error=normalized,
+        pruned_poles=model.pruned_poles,
+        fit_warnings=model.fit_warnings,
+    )
+
+
+def fit_z_models(
+    network: skrf.Network,
+    *,
+    fmax_hz: float | None = None,
+    fmin_hz: float | None = None,
+    low_freq_points_hz: Sequence[float] = DEFAULT_LOW_FREQ_POINTS_HZ,
+    z11_dc_ohm: float | None = None,
+    z21_dc_ohm: float = 0.0,
+    target_error: float = DEFAULT_FIT_TARGET_ERROR,
+    max_order: int = DEFAULT_FIT_MAX_ORDER,
+) -> tuple[RationalModel, RationalModel, dict[str, Any]]:
+    """Fit ``Z11`` and ``Z21`` of an open-circuit 2-port board.
+
+    Parameters
+    ----------
+    network:
+        2-port S-parameter network (see :func:`as_network`).
+    fmax_hz, fmin_hz:
+        Fit band in hertz.  ``None`` uses the network's full band.
+    low_freq_points_hz:
+        Synthetic samples inserted below the lowest measured frequency to
+        constrain the DC extrapolation (herts).  Entries above the lowest
+        measured frequency are ignored.
+    z11_dc_ohm:
+        Physical DC input resistance; ``None`` extrapolates the measured
+        ``Re(Z11)`` linearly to DC and clamps it positive.
+    z21_dc_ohm:
+        Physical DC transfer impedance.  The default ``0`` reflects a
+        continuous ground plane / capacitive probe with no DC transfer.
+    target_error, max_order:
+        Vector-fitting accuracy/order knobs.
+
+    Returns
+    -------
+    (z11_model, z21_model, metadata)
+        The rational models plus JSON-friendly fit provenance and warnings.
+
+    Raises
+    ------
+    BoardModelError
+        If the band is too small, the fit is unstable, or required data is
+        missing.
+    """
+
+    if not isinstance(network, skrf.Network):
+        raise BoardModelError("fit_z_models expects an skrf.Network")
+    if network.nports != 2:
+        raise BoardModelError("fit_z_models needs a 2-port network")
+    freq, s = _select_band(network, fmax_hz=fmax_hz, fmin_hz=fmin_hz)
+    z0_vector = np.real(np.asarray(network.z0[0])).astype(float).reshape(-1)
+    if z0_vector.size == 1:
+        z0_vector = np.full(2, float(z0_vector[0]))
+    if not np.all(np.isfinite(z0_vector)) or np.any(z0_vector <= 0.0):
+        raise BoardModelError(f"invalid reference impedance {z0_vector}")
+    z = _z_from_s(freq, s, z0_vector)
+    z11 = z[:, 0, 0]
+    z21 = z[:, 1, 0]
+
+    warnings: list[str] = []
+    if z11_dc_ohm is None:
+        z11_dc = _dc_estimate(z11, freq)
+    else:
+        z11_dc = float(z11_dc_ohm)
+    if z11_dc < 0.0:
+        warnings.append(f"negative Z11 DC estimate {z11_dc:.3e} ohm clamped to 0")
+        z11_dc = 0.0
+    z21_dc = float(z21_dc_ohm)
+    if z21_dc != 0.0:
+        warnings.append(
+            f"Z21 DC set to {z21_dc:.3e} ohm by the caller; the default is 0 for a "
+            "continuous plane / capacitive probe"
+        )
+
+    model11 = _fit_one_port(
+        z11,
+        freq,
+        name="Z11",
+        dc_value=z11_dc,
+        low_freq_points_hz=low_freq_points_hz,
+        target_error=target_error,
+        max_order=max_order,
+    )
+    model21 = _fit_one_port(
+        z21,
+        freq,
+        name="Z21",
+        dc_value=z21_dc,
+        low_freq_points_hz=low_freq_points_hz,
+        target_error=target_error,
+        max_order=max_order,
+    )
+
+    for model in (model11, model21):
+        if model.relative_error_median > 0.05:
+            warnings.append(
+                f"{model.name} median fit error {model.relative_error_median:.1%} exceeds 5%"
+            )
+        if model.relative_error_p90 > 0.20:
+            warnings.append(
+                f"{model.name} 90th-percentile fit error {model.relative_error_p90:.1%} exceeds 20%"
+            )
+
+    # The rational fit is only constrained near the synthetic low-frequency
+    # points; record what it actually does at DC for provenance.
+    dc_model11 = complex(model11.evaluate(np.array([0.0]))[0])
+    dc_model21 = complex(model21.evaluate(np.array([0.0]))[0])
+    if abs(dc_model21) > max(0.05, 0.02 * float(np.max(np.abs(z21)))):
+        warnings.append(
+            f"Z21 extrapolates to {abs(dc_model21):.3e} ohm at DC; "
+            "the physical target is 0 for a continuous plane/capacitive probe"
+        )
+
+    metadata: dict[str, Any] = {
+        "strategy": "vectorfit",
+        "formulation": "open-circuit Z11/Z21 state space",
+        "subcircuit_name": BOARD_SUBCKT_NAME,
+        "pins": list(BOARD_PINS),
+        "reference_ohm": float(z0_vector[0]),
+        "reference_ohm_vector": [float(value) for value in z0_vector],
+        "f_min_hz": float(freq[0]),
+        "f_max_hz": float(freq[-1]),
+        "n_points": int(freq.size),
+        "fit_band_hz": [float(freq[0]), float(freq[-1])],
+        "low_frequency_points_hz": [
+            float(value) for value in low_freq_points_hz if 0.0 < float(value) < freq[0]
+        ],
+        "dc": {"z11_ohm": float(z11_dc), "z21_ohm": float(z21_dc)},
+        "dc_model": {
+            "z11_ohm": [float(np.real(dc_model11)), float(np.imag(dc_model11))],
+            "z21_ohm": [float(np.real(dc_model21)), float(np.imag(dc_model21))],
+        },
+        "z11": model11.as_metadata(),
+        "z21": model21.as_metadata(),
+        "warnings": warnings,
+    }
+    return model11, model21, metadata
+
+
+def _format_number(value: float) -> str:
+    return f"{float(value):.15g}"
+
+
+def _b_source_line(name: str, positive: str, negative: str, expression: str) -> str:
+    """Emit a behavioural voltage source, wrapping long expressions with '+'."""
+
+    prefix = f"B{name} {positive} {negative} V = "
+    # Keep physical lines below ~900 characters; ngspice accepts '+' continuations.
+    chunks: list[str] = []
+    current = prefix
+    for token in expression.split(" + "):
+        addition = token if current is prefix else " + " + token
+        if len(current) + len(addition) > 900 and current is not prefix:
+            # Keep the operator at the end of the previous line; the leading
+            # '+' on the next line is the SPICE continuation marker.
+            chunks.append(current + " +")
+            current = "+ " + token
+        else:
+            current += addition
+    chunks.append(current)
+    return "\n".join(chunks)
+
+
+def _state_lines(
+    model: RationalModel,
+    *,
+    prefix: str,
+    capacitance_f: float,
+) -> tuple[list[str], list[tuple[float, str]]]:
+    """Return (netlist lines, output terms) for one rational response."""
+
+    lines: list[str] = []
+    terms: list[tuple[float, str]] = []
+    cap = float(capacitance_f)
+    for index, pole in enumerate(model.poles):
+        real = float(np.real(pole))
+        imag = float(np.imag(pole))
+        residue = model.residues[index]
+        if imag == 0.0:
+            if real >= 0.0:
+                raise BoardModelError(f"{model.name}: non-negative real pole {real:.3e}")
+            node = f"{prefix}x{index}"
+            lines.append(f"C{node} {node} 0 {_format_number(cap)}")
+            lines.append(f"F{node} 0 {node} V1 {_format_number(cap)}")
+            if abs(real) > 1e-9:
+                lines.append(f"R{node}p 0 {node} {_format_number(-1.0 / (real * cap))}")
+            terms.append((float(np.real(residue)), node))
+            continue
+
+        if imag < 0.0:
+            # The conjugate partner handles the pair; skip the negative pole.
+            continue
+        if real >= 0.0:
+            raise BoardModelError(
+                f"{model.name}: unstable complex pole pair with real part {real:.3e}"
+            )
+        xr = f"{prefix}x{index}r"
+        xi = f"{prefix}x{index}i"
+        resistance = -1.0 / (real * cap)
+        lines.append(f"C{xr} {xr} 0 {_format_number(cap)}")
+        lines.append(f"F{xr} 0 {xr} V1 {_format_number(cap)}")
+        lines.append(f"R{xr}p 0 {xr} {_format_number(resistance)}")
+        lines.append(f"G{xr}x 0 {xr} {xi} 0 {_format_number(-imag * cap)}")
+        lines.append(f"C{xi} {xi} 0 {_format_number(cap)}")
+        lines.append(f"R{xi}p 0 {xi} {_format_number(resistance)}")
+        lines.append(f"G{xi}x 0 {xi} {xr} 0 {_format_number(imag * cap)}")
+        terms.append((2.0 * float(np.real(residue)), xr))
+        terms.append((-2.0 * float(np.imag(residue)), xi))
+    return lines, terms
+
+
+def state_space_subcircuit(
+    z11: RationalModel,
+    z21: RationalModel,
+    *,
+    name: str = BOARD_SUBCKT_NAME,
+    capacitance_f: float = DEFAULT_STATE_CAPACITANCE_F,
+    comment: str | None = None,
+) -> str:
+    """Render the open-circuit Z11/Z21 state-space subcircuit.
+
+    Pins are ``inj ref prb pref``: drive ``inj``-``ref`` and observe
+    ``prb``-``pref``.  ``pref`` is tied to ``ref`` through a 1 nOhm resistor
+    so a four-terminal caller can leave it connected or short it externally.
+    """
+
+    if capacitance_f <= 0.0:
+        raise BoardModelError("capacitance_f must be positive")
+    if name != BOARD_SUBCKT_NAME and not name:
+        raise BoardModelError("subcircuit name must not be empty")
+
+    lines: list[str] = []
+    if comment:
+        lines.extend(f"* {line}" for line in comment.splitlines())
+    lines.append("* strategy: vector-fitted open-circuit Z-parameter state space")
+    lines.append(f"* Z11 poles: {z11.pole_count}, Z21 poles: {z21.pole_count}")
+    lines.append(f".SUBCKT {name} {' '.join(BOARD_PINS)}")
+    lines.append("* 0 V sense source: I1 = i(V1) flows into the board")
+    lines.append("V1 inj s1 0")
+
+    lines11, terms11 = _state_lines(z11, prefix="a", capacitance_f=capacitance_f)
+    lines21, terms21 = _state_lines(z21, prefix="b", capacitance_f=capacitance_f)
+    lines.append("* --- Z11 state networks ---")
+    lines.extend(lines11)
+    lines.append("* --- Z21 state networks ---")
+    lines.extend(lines21)
+
+    def expression(model: RationalModel, terms: list[tuple[float, str]]) -> str:
+        parts: list[str] = []
+        if model.constant != 0.0:
+            parts.append(f"({_format_number(model.constant)}*I(V1))")
+        for coefficient, node in terms:
+            if coefficient != 0.0:
+                parts.append(f"({_format_number(coefficient)}*V({node}))")
+        if model.proportional != 0.0:
+            # e * dI1/dt; the 1 H inductor converts the sensed current into its derivative.
+            node = f"{model.name.lower()}de"
+            parts.append(f"({_format_number(model.proportional / capacitance_f)}*V({node}))")
+        return " + ".join(parts) if parts else "0"
+
+    proportional_lines: list[str] = []
+    for model in (z11, z21):
+        if model.proportional != 0.0:
+            node = f"{model.name.lower()}de"
+            proportional_lines.append(f"L{node} {node} 0 1")
+            proportional_lines.append(f"F{node} 0 {node} V1 {_format_number(capacitance_f)}")
+    if proportional_lines:
+        lines.append("* --- proportional terms ---")
+        lines.extend(proportional_lines)
+
+    lines.append(
+        _b_source_line("Z11", "s1", "ref", expression(z11, terms11))
+    )
+    lines.append(
+        _b_source_line("Z21", "prb", "ref", expression(z21, terms21))
+    )
+    lines.append("Rpref pref ref 1e-9")
+    lines.append(f".ENDS {name}")
+    return "\n".join(lines) + "\n"
+
+
+def build_board_subcircuit(
+    network_or_data: Any,
+    *,
+    strategy: str = "vectorfit",
+    fmax: float | None = None,
+    fmin: float | None = None,
+    out_dir: str | Path | None = None,
+    name: str = BOARD_SUBCKT_NAME,
+    target_error: float = DEFAULT_FIT_TARGET_ERROR,
+    max_order: int = DEFAULT_FIT_MAX_ORDER,
+    z11_dc_ohm: float | None = None,
+    z21_dc_ohm: float = 0.0,
+    low_freq_points_hz: Sequence[float] = DEFAULT_LOW_FREQ_POINTS_HZ,
+) -> tuple[str, dict[str, Any]]:
+    """Convert frequency-domain board data into an ngspice subcircuit.
+
+    Parameters
+    ----------
+    network_or_data:
+        A 2-port :class:`skrf.Network`, Touchstone path, mapping, or
+        ``EmResult``-like object (see :func:`as_network`).
+    strategy:
+        ``"vectorfit"`` (default) or ``"auto"``.  ``"efref"`` raises
+        :class:`EfrefUnsupportedError` because ngspice 45.2 cannot run
+        ``E ... FREQ`` in transient analysis.
+    fmax:
+        Highest fitted frequency in hertz.  ``None`` uses the network maximum.
+        For an ESD edge with ~1 ns rise, 8-10 GHz is ample.
+    fmin:
+        Lowest fitted frequency in hertz.
+    out_dir:
+        When given, write ``<name>.sp`` and ``<name>.json`` there.
+    name:
+        Subcircuit name.
+    target_error, max_order:
+        Vector-fitting accuracy/order knobs.
+    z11_dc_ohm, z21_dc_ohm:
+        Physical DC limits; see :func:`fit_z_models`.
+    low_freq_points_hz:
+        Synthetic low-frequency samples used to constrain DC extrapolation.
+
+    Returns
+    -------
+    (subcircuit_text, metadata)
+        Metadata contains fit errors, pole counts, DC assumptions, warnings
+        and (when applicable) the written file paths.  The fitted
+        :class:`RationalModel` objects are also returned under
+        ``"z11_model"`` / ``"z21_model"`` for downstream validation code.
+    """
+
+    mode = strategy.strip().lower()
+    if mode == "efref":
+        raise EfrefUnsupportedError(
+            "ngspice 45.2 rewrites `E ... FREQ` to an XSPICE xfer model that only runs "
+            "in AC analysis; transient applies only the DC table gain. See "
+            "openemc.spice.subckt module docstring. Use strategy='vectorfit'."
+        )
+    if mode not in ("vectorfit", "auto", "z_state_space", "state_space"):
+        raise BoardModelError(
+            f"unknown strategy {strategy!r}; use 'vectorfit' or 'auto' "
+            "('efref' is documented as unusable in ngspice 45.2)"
+        )
+
+    network = as_network(network_or_data)
+    z11_model, z21_model, metadata = fit_z_models(
+        network,
+        fmax_hz=fmax,
+        fmin_hz=fmin,
+        low_freq_points_hz=low_freq_points_hz,
+        z11_dc_ohm=z11_dc_ohm,
+        z21_dc_ohm=z21_dc_ohm,
+        target_error=target_error,
+        max_order=max_order,
+    )
+    header = (
+        f"openEMC board subcircuit {name}\n"
+        f"fit band {metadata['f_min_hz']:.3e} .. {metadata['f_max_hz']:.3e} Hz, "
+        f"{metadata['n_points']} points\n"
+        f"Z11 median error {z11_model.relative_error_median:.2%}, "
+        f"Z21 median error {z21_model.relative_error_median:.2%}"
+    )
+    text = state_space_subcircuit(z11_model, z21_model, name=name, comment=header)
+    metadata = dict(metadata)
+    metadata["subcircuit_name"] = name
+    metadata["z11_model"] = z11_model
+    metadata["z21_model"] = z21_model
+
+    if out_dir is not None:
+        target = Path(out_dir).expanduser()
+        target.mkdir(parents=True, exist_ok=True)
+        sp_path = target / f"{name}.sp"
+        sp_path.write_text(text, encoding="utf-8")
+        json_metadata = {
+            key: value
+            for key, value in metadata.items()
+            if key not in ("z11_model", "z21_model")
+        }
+        json_path = target / f"{name}.json"
+        json_path.write_text(json.dumps(json_metadata, indent=2), encoding="utf-8")
+        metadata["subcircuit_path"] = str(sp_path)
+        metadata["metadata_path"] = str(json_path)
+    return text, metadata
+
+
+__all__ = [
+    "BOARD_PINS",
+    "BOARD_SUBCKT_NAME",
+    "DEFAULT_FIT_MAX_ORDER",
+    "DEFAULT_FIT_TARGET_ERROR",
+    "DEFAULT_LOW_FREQ_POINTS_HZ",
+    "DEFAULT_REFERENCE_OHM",
+    "DEFAULT_STATE_CAPACITANCE_F",
+    "BoardModelError",
+    "EfrefUnsupportedError",
+    "RationalModel",
+    "as_network",
+    "build_board_subcircuit",
+    "fit_z_models",
+    "state_space_subcircuit",
+]
